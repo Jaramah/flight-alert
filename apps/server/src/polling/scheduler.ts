@@ -68,10 +68,12 @@ export async function processOutboxOnce(
   sender: PushSender,
   resolveTarget: (deviceId: string) => PushTarget | null,
   now: number,
+  opts: { workerId?: string; leaseMs?: number } = {},
 ): Promise<DeliverySummary> {
   const summary: DeliverySummary = { delivered: 0, retried: 0, failed: 0, prune: [] };
+  const workerId = opts.workerId ?? 'worker-inmem';
 
-  for (const record of outbox.claimDue(now)) {
+  for (const record of outbox.claimDue(now, { workerId, leaseMs: opts.leaseMs })) {
     const target = resolveTarget(record.deviceId);
     if (target === null) {
       outbox.recordResult(record.id, 'terminal', now, 'no target/device');

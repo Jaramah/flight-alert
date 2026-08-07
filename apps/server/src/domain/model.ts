@@ -62,8 +62,15 @@ export interface NormalizedFlight {
   departure: Endpoint;
   arrival: Endpoint;
 
-  /** Vendor's last-updated timestamp (ISO-8601 UTC). Drives out-of-order protection. */
+  /** Vendor's last-updated timestamp (ISO-8601 UTC). Primary ordering key. */
   sourceUpdatedAt: string;
+  /**
+   * Provider sequence / event id: a monotonically increasing integer from the vendor for
+   * this flight, when the vendor supplies one. It is the ONLY thing that can order two
+   * snapshots sharing the same `sourceUpdatedAt`; without it, equal-timestamp snapshots are
+   * rejected rather than guessed (findings 3, 7, 8). Null when the vendor has no sequence.
+   */
+  sourceSequence: number | null;
   /** When this backend fetched the data (ISO-8601 UTC). */
   observedAt: string;
 }

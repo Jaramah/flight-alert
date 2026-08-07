@@ -4,18 +4,20 @@ import type { AlertType } from './types.ts';
  * Build a dedupe key for ONE occurrence of a transition.
  *
  * `salientValue` describes the change (e.g. `A10>A15`, the delay bucket, `cancelled`).
- * `occurrenceToken` is the accepted-observation token — the snapshot's `sourceUpdatedAt` —
- * which is strictly increasing across accepted snapshots. Including it means:
+ * `observationVersion` is the backend-assigned DURABLE monotonic version of the accepted
+ * snapshot (strictly increasing, persisted under the flight row lock). Including it means:
  *   - `A10 → A15 → A10` produces three DISTINCT keys → all three notify (finding 2);
  *   - re-processing or a delivery retry of the SAME occurrence reuses the SAME key → dedupe.
+ * Unlike a raw provider timestamp, the version is unique even across equal-timestamp
+ * snapshots and never regresses (finding 3).
  */
 export function dedupeKey(
   flightId: string,
   type: AlertType,
   salientValue: string | number,
-  occurrenceToken: string,
+  observationVersion: number,
 ): string {
-  return `${flightId}|${type}|${String(salientValue)}|${occurrenceToken}`;
+  return `${flightId}|${type}|${String(salientValue)}|v${observationVersion}`;
 }
 
 /**

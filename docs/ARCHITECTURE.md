@@ -94,29 +94,40 @@ snapshot. Four MVP alert types:
 
 Calm-by-default: notify on *meaningful change*, never every poll.
 
-### Stale / out-of-order protection
-Persist `last_applied_source_updated_at` (watermark) and `last_applied_content_hash` per
-flight. Compare **parsed instants**, not raw strings, so equivalent timestamps that differ
-textually (offsets, fractional seconds, `Z` vs `+00:00`) order correctly. Reject a snapshot
-older than the watermark. A snapshot with the **same** instant as the watermark is rejected
-only if its content hash is unchanged; changed content at an equal timestamp is still
-applied (tie-breaker) so a coarse vendor clock cannot discard a real change. This stops a
-stale cached response from "un-delaying" a flight and firing a spurious recovery.
+### Ordering (total order, no guessing)
+Order is `(sourceUpdatedAt instant, sourceSequence)`. Compare **parsed instants**, not raw
+strings, so textually-different-but-equal timestamps (offsets, fractional seconds, `Z` vs
+`+00:00`) order correctly. A snapshot is accepted only if it strictly advances that order:
+newer instant, or equal instant with a strictly greater provider `sourceSequence`. If two
+snapshots share an instant and there is no usable sequence, the newer one is **rejected**,
+not guessed — a content difference is not evidence of recency. This makes `A@T → B@T →
+replay A@T` safe: the replay's sequence is ≤ the last applied and is rejected, so state
+cannot regress.
 
-### Occurrence-based dedupe
-`dedupe_key = flight|type|salient|occurrence_token`, where the occurrence token is the
-accepted snapshot's `sourceUpdatedAt` (strictly increasing across accepted snapshots). So a
-recurring change (gate `A10 → A15 → A10`) yields **distinct** keys and each notifies, while
-re-derivation/retry of the same occurrence reuses the key and dedupes.
+### Durable observation version + occurrence dedupe
+On each accepted snapshot the backend increments a durable, persisted `observation_version`
+**inside the row-locked transaction** — a globally-serialized monotonic counter. Dedupe keys
+embed it: `flight|type|salient|v{version}`. A recurring change (gate `A10 → A15 → A10`)
+yields **distinct** versioned keys and each notifies, while a re-derivation/retry of the same
+occurrence reuses the key and dedupes. Unlike a timestamp or content hash, the version is
+unique across equal-timestamp snapshots and never regresses.
 
-### Reliable delivery (transactional outbox)
-Alerts are written to an **outbox** (`alerts` table) with a delivery lifecycle
-`pending → delivering → delivered | failed`, `attempts`, and `next_attempt_at`. Enqueue is
-idempotent on `dedupe_key`. A delivery worker claims due rows (`FOR UPDATE SKIP LOCKED`),
-sends via APNs, then classifies the result: **200** → delivered; **429/5xx/network** →
-retryable (return to `pending` with exponential backoff, capped, up to `max_attempts`);
-**410** → mark failed and prune the device token; other 4xx → terminal. A crash, timeout, or
-transient error therefore never loses an alert — the antithesis of insert-before-send.
+### Atomic apply
+Applying one observation runs in a single transaction: `SELECT … FOR UPDATE` on the flight,
+validate ordering, assign the next `observation_version`, append `flight_states`, update the
+flight's alert state, and `INSERT … ON CONFLICT DO NOTHING` the subscriber outbox rows.
+Concurrent pollers serialize on the row lock, so neither state advancement nor enqueue can
+interleave on stale state.
+
+### Reliable delivery (leased transactional outbox)
+Alerts live in the `alerts` outbox with lifecycle `pending → delivering → delivered |
+failed`, `attempts`, `next_attempt_at`, and a **lease** (`worker_id`, `claimed_at`,
+`lease_expires_at`). A worker claims due rows with `FOR UPDATE SKIP LOCKED` — due = pending &
+past `next_attempt_at`, **or** `delivering` with an **expired lease** (its worker died after
+claiming, so the row is reclaimed rather than stuck forever). It sends, then classifies:
+**200** → delivered; **429/5xx/network** → retryable (back to `pending`, exponential backoff,
+up to `max_attempts`); **410** → failed + prune device token; other 4xx → terminal. A crash,
+timeout, or transient error never loses an alert — including a crash *after* claiming.
 
 ## 7. Adaptive polling
 - >24h out: every 6h · 24h–3h: hourly · 3h–arrival window: every 5–10 min · en route:
@@ -134,13 +145,20 @@ token and device UUID are never used as credentials. Each device also records it
 to the correct APNs host. If APNs is not fully configured the server fails to start unless
 `APNS_ALLOW_NOOP=1` is set for dev/test.
 
-- `POST /v1/devices` — register/update APNs token + environment → returns device bearer token
+- `POST /v1/devices` — register/update APNs token + environment → returns device bearer token (unauthenticated bootstrap)
+- `POST /v1/devices/rotate` — issue a new bearer, invalidate the old (auth)
+- `POST /v1/devices/revoke` — revoke this device's bearer (auth)
 - `GET  /v1/flights/search?flightNumber=&date=` (and/or `?from=&to=&date=`) — normalized candidates, no tracking
-- `POST /v1/subscriptions` — start tracking (creates flight row if new)
-- `GET  /v1/subscriptions` — upcoming list (current normalized state each)
-- `GET  /v1/subscriptions/{id}` — detail + recent history
-- `DELETE /v1/subscriptions/{id}` — stop tracking
+- `POST /v1/subscriptions` — start tracking (resolves the flight via the provider, upserts flight+subscription) (auth)
+- `GET  /v1/subscriptions` — this device's tracked flights (auth)
+- `DELETE /v1/subscriptions/{id}` — stop tracking (auth)
 - `GET  /v1/health`
+
+**Testing.** `npm test` runs the pure/unit suite (no DB). `npm run test:integration` boots a
+**disposable** Postgres 16 cluster under a temp path, applies the migration, runs the
+separate-connection concurrency/crash suite (two-worker claim races, unique-enqueue races,
+rollback, retry, worker-death lease recovery, concurrent state advancement, auth end-to-end),
+then stops and removes the cluster. No persistent service is created.
 
 ## 9. Repo layout (monorepo)
 ```

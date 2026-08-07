@@ -35,11 +35,18 @@ export interface FlightAlertState {
    */
   lastAppliedSourceUpdatedAt: string | null;
   /**
-   * Content hash of the last accepted snapshot's salient fields. Tie-breaker for the case
-   * where a new snapshot carries the SAME `sourceUpdatedAt` as the watermark: identical
-   * content is rejected as a duplicate, changed content is still applied (finding 7).
+   * Provider sequence of the last accepted snapshot. Combined with the timestamp watermark
+   * it gives a total order: at an equal timestamp, only a strictly greater sequence is
+   * accepted; absent a sequence, equal timestamps are rejected (findings 3, 7, 8).
    */
-  lastAppliedContentHash: string | null;
+  lastAppliedSourceSequence: number | null;
+  /**
+   * Durable, backend-assigned monotonic version — incremented once per ACCEPTED snapshot
+   * inside the serialized (row-locked) transaction, then persisted. This — not a content
+   * hash — is the recency signal embedded in dedupe keys, so every accepted transition has
+   * a unique, ordered occurrence id (findings 2, 3).
+   */
+  observationVersion: number;
   /** Last departure delay (minutes) we notified on, for delay-step debouncing. */
   lastNotifiedDelayMinutes: number | null;
   /** Last departure gate we notified on. */
@@ -53,7 +60,8 @@ export interface FlightAlertState {
 export function initialAlertState(): FlightAlertState {
   return {
     lastAppliedSourceUpdatedAt: null,
-    lastAppliedContentHash: null,
+    lastAppliedSourceSequence: null,
+    observationVersion: 0,
     lastNotifiedDelayMinutes: null,
     lastNotifiedGate: null,
     lastNotifiedTerminal: null,

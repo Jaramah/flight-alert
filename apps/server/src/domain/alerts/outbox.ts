@@ -15,11 +15,26 @@ export interface OutboxRecord {
   status: OutboxStatus;
   attempts: number;
   maxAttempts: number;
-  /** Epoch ms; a due record has status pending and nextAttemptAt <= now. */
+  /** Epoch ms; a due record is pending with nextAttemptAt <= now, or a lapsed lease. */
   nextAttemptAt: number;
+  /** Worker id holding the current claim (while status = delivering). */
+  workerId: string | null;
+  /** Epoch ms when the current claim was taken. */
+  claimedAt: number | null;
+  /** Epoch ms when the claim lease expires; a delivering row past this is reclaimable. */
+  leaseExpiresAt: number | null;
   lastError: string | null;
   deliveredAt: number | null;
 }
+
+export interface ClaimOptions {
+  workerId: string;
+  /** Lease duration in ms; a claim not resolved within this window is reclaimable. */
+  leaseMs?: number;
+  limit?: number;
+}
+
+export const DEFAULT_LEASE_MS = 60_000;
 
 /**
  * Map an APNs HTTP status (or 0 for a network/timeout failure) to a delivery decision.
@@ -79,6 +94,9 @@ export class InMemoryOutbox {
       attempts: 0,
       maxAttempts: params.maxAttempts ?? 6,
       nextAttemptAt: params.now,
+      workerId: null,
+      claimedAt: null,
+      leaseExpiresAt: null,
       lastError: null,
       deliveredAt: null,
     };
@@ -88,16 +106,28 @@ export class InMemoryOutbox {
   }
 
   /**
-   * Atomically claim due records (status pending, nextAttemptAt <= now), flipping them to
-   * `delivering` so a concurrent claim cannot pick the same record (finding: concurrent claim).
+   * Atomically claim due work under a lease. "Due" = a pending row whose nextAttemptAt has
+   * passed, OR a `delivering` row whose lease has EXPIRED (its worker died after claiming —
+   * finding: crash-after-claim). Claiming flips status to `delivering`, stamps the worker id
+   * and a fresh lease, and bumps attempts, so a concurrent claim cannot take the same row.
    */
-  claimDue(now: number, limit = 100): OutboxRecord[] {
+  claimDue(now: number, opts: ClaimOptions): OutboxRecord[] {
+    const leaseMs = opts.leaseMs ?? DEFAULT_LEASE_MS;
+    const limit = opts.limit ?? 100;
     const claimed: OutboxRecord[] = [];
     for (const record of this.byId.values()) {
       if (claimed.length >= limit) break;
-      if (record.status === 'pending' && record.nextAttemptAt <= now) {
+      const duePending = record.status === 'pending' && record.nextAttemptAt <= now;
+      const lapsedLease =
+        record.status === 'delivering' &&
+        record.leaseExpiresAt !== null &&
+        record.leaseExpiresAt <= now;
+      if (duePending || lapsedLease) {
         record.status = 'delivering';
         record.attempts += 1;
+        record.workerId = opts.workerId;
+        record.claimedAt = now;
+        record.leaseExpiresAt = now + leaseMs;
         claimed.push(record);
       }
     }
@@ -108,6 +138,11 @@ export class InMemoryOutbox {
   recordResult(id: string, outcome: DeliveryOutcome, now: number, error?: string): OutboxRecord {
     const record = this.byId.get(id);
     if (record === undefined) throw new Error(`Unknown outbox record ${id}`);
+
+    // Any resolution releases the claim lease.
+    record.workerId = null;
+    record.claimedAt = null;
+    record.leaseExpiresAt = null;
 
     switch (outcome) {
       case 'delivered':

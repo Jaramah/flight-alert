@@ -115,11 +115,27 @@ test('retries stop after maxAttempts', async () => {
   assert.equal(outbox.get('ob_1')!.status, 'failed', 'exhausted after maxAttempts');
 });
 
-test('claimDue flips records to delivering so a concurrent claim cannot double-send', () => {
+test('claimDue leases records so a concurrent claim cannot double-send', () => {
   const outbox = new InMemoryOutbox();
   outbox.enqueue({ alert: alert('k1'), subscriptionId: 's', deviceId: 'd', now: 0 });
-  const firstWorker = outbox.claimDue(0);
-  const secondWorker = outbox.claimDue(0);
+  const firstWorker = outbox.claimDue(0, { workerId: 'w1', leaseMs: 30_000 });
+  const secondWorker = outbox.claimDue(0, { workerId: 'w2', leaseMs: 30_000 });
   assert.equal(firstWorker.length, 1);
-  assert.equal(secondWorker.length, 0, 'second concurrent claim gets nothing');
+  assert.equal(secondWorker.length, 0, 'second concurrent claim gets nothing while lease holds');
+  assert.equal(firstWorker[0]!.workerId, 'w1');
+});
+
+test('an expired lease is reclaimable (crash-after-claim recovery, finding 1)', () => {
+  const outbox = new InMemoryOutbox();
+  outbox.enqueue({ alert: alert('k1'), subscriptionId: 's', deviceId: 'd', now: 0 });
+  // w1 claims but "dies" (never records a result). Lease is 30s.
+  const w1 = outbox.claimDue(0, { workerId: 'w1', leaseMs: 30_000 });
+  assert.equal(w1.length, 1);
+  // Before the lease expires, nobody else can take it.
+  assert.equal(outbox.claimDue(10_000, { workerId: 'w2' }).length, 0);
+  // After the lease expires, w2 reclaims it — the alert is not stuck forever.
+  const w2 = outbox.claimDue(31_000, { workerId: 'w2', leaseMs: 30_000 });
+  assert.equal(w2.length, 1);
+  assert.equal(w2[0]!.workerId, 'w2');
+  assert.equal(w2[0]!.attempts, 2, 'reclaim counts as another attempt');
 });

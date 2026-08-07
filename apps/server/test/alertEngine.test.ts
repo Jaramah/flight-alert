@@ -7,6 +7,7 @@ import type { FlightStatus, NormalizedFlight } from '../src/domain/model.ts';
 /** Build a snapshot with sensible defaults; override the salient fields per test. */
 function snap(overrides: {
   sourceUpdatedAt: string;
+  sourceSequence?: number | null;
   status?: FlightStatus;
   gate?: string | null;
   terminal?: string | null;
@@ -43,6 +44,7 @@ function snap(overrides: {
       timezone: 'Europe/London',
     },
     sourceUpdatedAt: overrides.sourceUpdatedAt,
+    sourceSequence: overrides.sourceSequence ?? null,
     observedAt: overrides.sourceUpdatedAt,
   };
 }
@@ -138,46 +140,74 @@ test('out-of-order / stale snapshot is rejected and produces no alerts', () => {
   assert.equal(stale.state.lastNotifiedGate, 'A10', 'stale data must not mutate state');
 });
 
-test('equal timestamp with identical content is rejected (idempotent redelivery)', () => {
+test('equal timestamp WITHOUT a provider sequence is rejected (cannot prove order)', () => {
   const first = applySnapshot(initialAlertState(), snap({
     sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
+    sourceSequence: null,
     gate: 'A10',
   }));
+  // Same instant, no sequence to prove recency → rejected even though the gate "changed".
   const same = applySnapshot(first.state, snap({
     sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
-    gate: 'A10',
+    sourceSequence: null,
+    gate: 'A15',
   }));
   assert.equal(same.accepted, false);
   assert.deepEqual(same.alerts, []);
+  assert.equal(same.state.lastNotifiedGate, 'A10', 'state must not regress');
 });
 
-test('equal timestamp with CHANGED content is applied (content tie-breaker)', () => {
+test('equal timestamp with a STRICTLY GREATER sequence is applied', () => {
   const first = applySnapshot(initialAlertState(), snap({
     sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
+    sourceSequence: 5,
     gate: 'A10',
   }));
-  // Same coarse vendor timestamp, but the gate actually moved: must not be discarded.
-  const changed = applySnapshot(first.state, snap({
+  const next = applySnapshot(first.state, snap({
     sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
+    sourceSequence: 6,
     gate: 'A15',
   }));
-  assert.equal(changed.accepted, true);
-  assert.equal(changed.alerts.length, 1);
-  assert.equal(changed.alerts[0]!.type, 'GATE_CHANGE');
+  assert.equal(next.accepted, true);
+  assert.equal(next.alerts[0]!.type, 'GATE_CHANGE');
 });
 
-test('offset and Z representations of the same instant order equal, not stale', () => {
+test('replay A@T → B@T → A@T cannot regress state (lower/equal sequence rejected)', () => {
+  const a = applySnapshot(initialAlertState(), snap({ sourceUpdatedAt: '2026-08-28T17:10:00.000Z', sourceSequence: 1, gate: 'A10' }));
+  const b = applySnapshot(a.state, snap({ sourceUpdatedAt: '2026-08-28T17:10:00.000Z', sourceSequence: 2, gate: 'A15' }));
+  assert.equal(b.accepted, true);
+  // Replaying the earlier A@T (sequence 1) must be rejected — no regression.
+  const replay = applySnapshot(b.state, snap({ sourceUpdatedAt: '2026-08-28T17:10:00.000Z', sourceSequence: 1, gate: 'A10' }));
+  assert.equal(replay.accepted, false);
+  assert.equal(replay.state.lastNotifiedGate, 'A15');
+});
+
+test('offset and Z representations of the same instant are treated equal', () => {
   const first = applySnapshot(initialAlertState(), snap({
     sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
+    sourceSequence: 1,
     gate: 'A10',
   }));
-  // Same instant expressed with a +00:00 offset and changed content → applied.
+  // Same instant via +00:00 offset, equal sequence → rejected (equal, not greater).
   const eq = applySnapshot(first.state, snap({
     sourceUpdatedAt: '2026-08-28T17:10:00.000+00:00',
+    sourceSequence: 1,
     gate: 'A15',
   }));
-  assert.equal(eq.accepted, true);
-  assert.equal(eq.alerts[0]!.type, 'GATE_CHANGE');
+  assert.equal(eq.accepted, false, 'equal instant + equal sequence is not an advance');
+});
+
+test('durable observation_version increments once per accepted snapshot', () => {
+  let s = initialAlertState();
+  assert.equal(s.observationVersion, 0);
+  s = applySnapshot(s, snap({ sourceUpdatedAt: '2026-08-28T17:00:00.000Z', gate: 'A10' })).state;
+  assert.equal(s.observationVersion, 1);
+  s = applySnapshot(s, snap({ sourceUpdatedAt: '2026-08-28T17:05:00.000Z', gate: 'A15' })).state;
+  assert.equal(s.observationVersion, 2);
+  // A rejected (stale) snapshot does NOT bump the version.
+  const stale = applySnapshot(s, snap({ sourceUpdatedAt: '2026-08-28T17:01:00.000Z', gate: 'A20' }));
+  assert.equal(stale.accepted, false);
+  assert.equal(stale.state.observationVersion, 2);
 });
 
 test('cancellation precedence: a cancelled snapshot emits only CANCELLATION', () => {

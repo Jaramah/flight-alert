@@ -45,7 +45,7 @@ export function expandScenario(s: MockScenario): NormalizedFlight[] {
   let delay: number | null = null;
   let estimated: string | null = null;
 
-  return s.steps.map((step) => {
+  return s.steps.map((step, index) => {
     if (step.status !== undefined) status = step.status;
     if (step.depGate !== undefined) gate = step.depGate;
     if (step.depTerminal !== undefined) terminal = step.depTerminal;
@@ -86,6 +86,7 @@ export function expandScenario(s: MockScenario): NormalizedFlight[] {
       departure,
       arrival,
       sourceUpdatedAt: iso(s.baseUtc, step.minutesAfterBase),
+      sourceSequence: index, // monotonic provider sequence for deterministic ordering
       observedAt: iso(s.baseUtc, step.minutesAfterBase),
     } satisfies NormalizedFlight;
   });

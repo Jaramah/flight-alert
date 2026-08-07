@@ -5,10 +5,9 @@ import UserNotifications
 /// piece a SwiftUI `App` lacks on its own: `registerForRemoteNotifications()` must be
 /// called on the main thread, and the resulting APNs token arrives here — we forward it to
 /// the backend via `PushRegistrationManager` (finding 4).
+@MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    /// The backend base URL. Injected from configuration/build settings in a real build.
-    private let apiBaseURL = URL(string: "https://api.flightalert.example")!
-    private lazy var pushManager = PushRegistrationManager(api: APIClient(baseURL: apiBaseURL))
+    private let pushManager = PushRegistrationManager(session: .shared)
 
     func application(
         _ application: UIApplication,

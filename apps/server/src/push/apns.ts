@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { createPrivateKey, sign as cryptoSign, type KeyObject } from 'node:crypto';
 import type { AppConfig } from '../config/config.ts';
 import type { AlertEvent } from '../domain/alerts/types.ts';
 
@@ -58,6 +60,44 @@ export class ApnsPushSender implements PushSender {
     // TODO(Phase 1): sign ES256 JWT from the .p8, POST `${host}/3/device/${target.token}`.
     throw new Error(`ApnsPushSender.send not yet implemented (Phase 1). Would POST to ${host}.`);
   }
+}
+
+/**
+ * Load an APNs `.p8` private key and confirm it is USABLE for signing — not merely present.
+ * Verifies the file is readable, parses as a PKCS#8 EC key on the P-256 curve (what ES256
+ * APNs JWTs require), and can actually produce a signature. Throws a descriptive error on
+ * any failure so unusable key material fails at startup, not at first push (finding 6).
+ */
+export function loadAndVerifyApnsKey(keyPath: string): KeyObject {
+  let pem: string;
+  try {
+    pem = readFileSync(keyPath, 'utf8');
+  } catch (err) {
+    throw new Error(`APNs key not readable at ${keyPath}: ${err instanceof Error ? err.message : err}`);
+  }
+
+  let key: KeyObject;
+  try {
+    key = createPrivateKey({ key: pem, format: 'pem' });
+  } catch (err) {
+    throw new Error(`APNs key at ${keyPath} is not a valid PEM private key: ${err instanceof Error ? err.message : err}`);
+  }
+
+  if (key.asymmetricKeyType !== 'ec') {
+    throw new Error(`APNs key at ${keyPath} must be an EC key, got ${key.asymmetricKeyType ?? 'unknown'}.`);
+  }
+  const curve = key.asymmetricKeyDetails?.namedCurve;
+  if (curve !== 'prime256v1') {
+    throw new Error(`APNs key at ${keyPath} must be on P-256 (prime256v1), got ${curve ?? 'unknown'}.`);
+  }
+
+  // Prove signing works (ES256 = ECDSA P-256 + SHA-256, IEEE-P1363 encoding for JWT).
+  try {
+    cryptoSign('sha256', Buffer.from('apns-key-usability-probe'), { key, dsaEncoding: 'ieee-p1363' });
+  } catch (err) {
+    throw new Error(`APNs key at ${keyPath} could not sign: ${err instanceof Error ? err.message : err}`);
+  }
+  return key;
 }
 
 /**

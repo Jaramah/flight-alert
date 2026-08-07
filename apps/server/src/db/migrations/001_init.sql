@@ -29,9 +29,11 @@ CREATE TABLE IF NOT EXISTS flights (
   provider_ref                  TEXT,
   next_poll_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
   terminal_at                   TIMESTAMPTZ,             -- set when flight reaches terminal state
-  -- Alerting watermark + tie-breaker + last-notified values (domain/alerts/types.ts).
+  -- Ordering watermark (domain/alerts/types.ts): instant + provider sequence give a total
+  -- order; observation_version is the backend-assigned durable monotonic occurrence id.
   last_applied_source_updated_at TIMESTAMPTZ,
-  last_applied_content_hash     TEXT,
+  last_applied_source_sequence  BIGINT,
+  observation_version           BIGINT NOT NULL DEFAULT 0,
   last_notified_delay_minutes   INTEGER,
   last_notified_gate            TEXT,
   last_notified_terminal        TEXT,
@@ -45,15 +47,18 @@ CREATE INDEX IF NOT EXISTS flights_due_poll_idx
 
 -- Append-only observation log — enables diffing and out-of-order detection.
 CREATE TABLE IF NOT EXISTS flight_states (
-  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  flight_id         TEXT NOT NULL REFERENCES flights (id) ON DELETE CASCADE,
-  snapshot          JSONB NOT NULL,     -- NormalizedFlight
-  source_updated_at TIMESTAMPTZ NOT NULL,
-  observed_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  flight_id          TEXT NOT NULL REFERENCES flights (id) ON DELETE CASCADE,
+  snapshot           JSONB NOT NULL,     -- NormalizedFlight
+  source_updated_at  TIMESTAMPTZ NOT NULL,
+  source_sequence    BIGINT,             -- provider sequence/event id when available
+  observation_version BIGINT NOT NULL,   -- durable version assigned on accept
+  observed_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT flight_states_version_uniq UNIQUE (flight_id, observation_version)
 );
 
 CREATE INDEX IF NOT EXISTS flight_states_flight_idx
-  ON flight_states (flight_id, source_updated_at DESC);
+  ON flight_states (flight_id, observation_version DESC);
 
 CREATE TABLE IF NOT EXISTS subscriptions (
   id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -81,6 +86,11 @@ CREATE TABLE IF NOT EXISTS alerts (
   attempts        INTEGER NOT NULL DEFAULT 0,
   max_attempts    INTEGER NOT NULL DEFAULT 6,
   next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Lease-based claim: a delivering row past its lease_expires_at was abandoned (worker
+  -- died after claiming) and is reclaimable — no alert is stuck forever (finding: crash-after-claim).
+  worker_id       TEXT,
+  claimed_at      TIMESTAMPTZ,
+  lease_expires_at TIMESTAMPTZ,
   last_error      TEXT,
   delivered_at    TIMESTAMPTZ,
   apns_status     INTEGER,
@@ -90,7 +100,8 @@ CREATE TABLE IF NOT EXISTS alerts (
   CONSTRAINT alerts_dedupe_uniq UNIQUE (subscription_id, dedupe_key)
 );
 
--- Delivery worker claim index: due = pending and next_attempt_at <= now.
-CREATE INDEX IF NOT EXISTS alerts_due_idx
+-- Delivery-worker claim index: a row is claimable if pending & due, OR delivering with an
+-- expired lease (reclaim). Partial index over the not-yet-terminal states.
+CREATE INDEX IF NOT EXISTS alerts_claimable_idx
   ON alerts (next_attempt_at)
-  WHERE status = 'pending';
+  WHERE status IN ('pending', 'delivering');

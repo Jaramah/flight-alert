@@ -25,6 +25,7 @@ function flight(overrides: Partial<NormalizedFlight> = {}): NormalizedFlight {
       scheduledLocalDate: '2026-08-28', timezone: 'Europe/London',
     },
     sourceUpdatedAt: DEP,
+    sourceSequence: null,
     observedAt: DEP,
     ...overrides,
   };
