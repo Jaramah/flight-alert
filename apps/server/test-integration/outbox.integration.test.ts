@@ -61,25 +61,46 @@ test('concurrent pollers with different snapshots cannot regress or corrupt stat
   assert.equal(rows[0].last_notified_gate, 'A20', 'final gate is the newest');
 });
 
-test('two workers claiming concurrently never take the same row (FOR UPDATE SKIP LOCKED)', async () => {
+test('concurrent workers claim every row exactly once, none lost or doubled (SKIP LOCKED)', async () => {
   const { deviceId } = await repo.registerDevice('apns-token-1', 'production');
-  const sub = await repo.createSubscription(deviceId, flight());
-  // Enqueue several alerts by walking gate changes.
-  let t = 0;
-  for (const g of ['A10', 'A15', 'A20', 'A25', 'A30', 'A35']) {
-    t += 5;
-    await repo.applyObservationTx(flight({ sourceUpdatedAt: `2026-08-28T17:${String(t).padStart(2, '0')}:00.000Z`, gate: g }));
+  await repo.createSubscription(deviceId, flight());
+  // Seed an initial gate (silent first-assignment), then 20 gate CHANGES = 20 alerts.
+  await repo.applyObservationTx(flight({ sourceUpdatedAt: '2026-08-28T17:00:00.000Z', gate: 'G0' }));
+  for (let i = 1; i <= 20; i++) {
+    await repo.applyObservationTx(
+      flight({ sourceUpdatedAt: `2026-08-28T17:${String(i).padStart(2, '0')}:00.000Z`, gate: `G${i}` }),
+    );
   }
-  void sub;
+  assert.equal((await repo.alertStatusCounts(flight().id))['pending'], 20);
 
-  const [w1, w2] = await Promise.all([
-    repo.claimDue('w1', { limit: 100 }),
-    repo.claimDue('w2', { limit: 100 }),
-  ]);
-  const ids1 = new Set(w1.map((r) => r.id));
-  const overlap = w2.filter((r) => ids1.has(r.id));
-  assert.equal(overlap.length, 0, 'no row claimed by both workers');
-  assert.equal(w1.length + w2.length, 5, 'all five gate-change alerts claimed exactly once total');
+  // Drive repeated concurrent claim rounds with 4 workers until the queue drains, delivering
+  // each claimed row. The SKIP LOCKED guarantee is MUTUAL EXCLUSION (never the same row
+  // twice) and NO LOSS (every row ends delivered) — not that one round claims everything (a
+  // row momentarily locked by another worker is skipped and picked up next round).
+  const everClaimed = new Set<string>();
+  let delivered = 0;
+  const now = '2026-08-28T20:00:00.000Z';
+  for (let round = 0; round < 30 && delivered < 20; round++) {
+    const claims = await Promise.all(
+      ['w1', 'w2', 'w3', 'w4'].map((w) => repo.claimDue(w, { now, leaseMs: 60_000, limit: 100 })),
+    );
+    for (const row of claims.flat()) {
+      assert.equal(everClaimed.has(row.id), false, 'a row must never be claimed twice');
+      everClaimed.add(row.id);
+      const won = await repo.recordResult(
+        row.id,
+        'delivered',
+        { workerId: row.workerId, claimToken: row.claimToken },
+        { now },
+      );
+      assert.equal(won, true);
+      delivered += 1;
+    }
+  }
+  assert.equal(delivered, 20, 'every row delivered exactly once, none lost');
+  const counts = await repo.alertStatusCounts(flight().id);
+  assert.equal(counts['delivered'], 20);
+  assert.equal(counts['pending'] ?? 0, 0);
 });
 
 test('a retryable result returns the row to pending with a future next_attempt', async () => {
@@ -89,7 +110,13 @@ test('a retryable result returns the row to pending with a future next_attempt',
 
   const now = '2026-08-28T18:00:00.000Z';
   const [claimed] = await repo.claimDue('w1', { now });
-  await repo.recordResult(claimed!.id, 'retryable', { now, apnsStatus: 503 });
+  const won = await repo.recordResult(
+    claimed!.id,
+    'retryable',
+    { workerId: claimed!.workerId, claimToken: claimed!.claimToken },
+    { now, apnsStatus: 503 },
+  );
+  assert.equal(won, true);
 
   // Not immediately re-claimable (backoff pushed next_attempt into the future).
   assert.equal((await repo.claimDue('w1', { now })).length, 0);
@@ -117,6 +144,80 @@ test('worker death after claim: an expired lease is reclaimed, not lost forever 
   const reclaimed = await repo.claimDue('w2', { now: afterExpiry, leaseMs: 30_000 });
   assert.equal(reclaimed.length, 1, 'reclaimed after lease expiry');
   assert.equal(reclaimed[0]!.attempts, 2, 'reclaim is a second attempt');
+});
+
+test('a stale worker cannot overwrite a reclaiming worker\'s delivered result (fencing)', async () => {
+  await seedDeviceAndSubscription(pool, repo);
+  await repo.applyObservationTx(flight({ sourceUpdatedAt: '2026-08-28T17:00:00.000Z', gate: 'A10' }));
+  await repo.applyObservationTx(flight({ sourceUpdatedAt: '2026-08-28T17:05:00.000Z', gate: 'A15' }));
+
+  // W1 claims and stalls.
+  const t0 = '2026-08-28T18:00:00.000Z';
+  const [w1claim] = await repo.claimDue('W1', { now: t0, leaseMs: 30_000 });
+  assert.ok(w1claim);
+
+  // Lease expires; W2 reclaims and delivers successfully.
+  const t1 = '2026-08-28T18:00:40.000Z';
+  const [w2claim] = await repo.claimDue('W2', { now: t1, leaseMs: 30_000 });
+  assert.ok(w2claim);
+  assert.notEqual(w2claim!.claimToken, w1claim!.claimToken);
+  const w2won = await repo.recordResult(
+    w2claim!.id,
+    'delivered',
+    { workerId: w2claim!.workerId, claimToken: w2claim!.claimToken },
+    { now: t1 },
+  );
+  assert.equal(w2won, true);
+
+  // W1 returns late with its OLD token — must change zero rows.
+  const w1won = await repo.recordResult(
+    w1claim!.id,
+    'terminal',
+    { workerId: w1claim!.workerId, claimToken: w1claim!.claimToken },
+    { now: '2026-08-28T18:01:00.000Z', error: 'stale' },
+  );
+  assert.equal(w1won, false, 'stale worker won nothing');
+
+  const { rows } = await pool.query(`SELECT status FROM alerts WHERE id=$1`, [w1claim!.id]);
+  assert.equal(rows[0].status, 'delivered', 'delivered state remains final');
+});
+
+test('crash-loop exhaustion is capped by max_attempts during reclaim', async () => {
+  const { deviceId } = await repo.registerDevice('apns-token-1', 'production');
+  await repo.createSubscription(deviceId, flight());
+  await repo.applyObservationTx(flight({ sourceUpdatedAt: '2026-08-28T17:00:00.000Z', gate: 'A10' }));
+  await repo.applyObservationTx(flight({ sourceUpdatedAt: '2026-08-28T17:05:00.000Z', gate: 'A15' }));
+  // Force a tiny cap for the test.
+  await pool.query(`UPDATE alerts SET max_attempts = 3`);
+
+  // Simulate a worker that claims then always dies (never records). Each reclaim = 1 attempt.
+  let t = 0;
+  for (let i = 0; i < 3; i++) {
+    const now = new Date(Date.parse('2026-08-28T18:00:00.000Z') + t).toISOString();
+    const claimed = await repo.claimDue('crasher', { now, leaseMs: 10_000 });
+    assert.equal(claimed.length, 1, `attempt ${i + 1} claimed`);
+    t += 20_000; // advance past the lease so the next iteration reclaims
+  }
+  // Next reclaim finds attempts >= max_attempts → reaped to failed, not claimed again.
+  const finalNow = new Date(Date.parse('2026-08-28T18:00:00.000Z') + t).toISOString();
+  const after = await repo.claimDue('crasher', { now: finalNow, leaseMs: 10_000 });
+  assert.equal(after.length, 0, 'exhausted row is no longer claimable');
+  const counts = await repo.alertStatusCounts(flight().id);
+  assert.equal(counts['failed'], 1, 'row was reaped to failed');
+});
+
+test('concurrent registration of the same APNs token creates exactly one device', async () => {
+  const [a, b] = await Promise.all([
+    repo.registerDevice('race-token', 'production'),
+    repo.registerDevice('race-token', 'production'),
+  ]);
+  const created = [a, b].filter((r) => r.created);
+  assert.equal(created.length, 1, 'exactly one insert won the race');
+  assert.equal(created[0]!.bearerToken !== null, true, 'the winner gets a bearer');
+  const loser = [a, b].find((r) => !r.created)!;
+  assert.equal(loser.bearerToken, null, 'the loser gets no bearer (no unauthenticated rotation)');
+  const { rows } = await pool.query(`SELECT count(*)::int AS n FROM devices WHERE apns_token='race-token'`);
+  assert.equal(rows[0].n, 1);
 });
 
 test('a manual transaction that throws rolls back with no partial rows', async () => {

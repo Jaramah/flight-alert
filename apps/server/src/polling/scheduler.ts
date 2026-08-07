@@ -74,9 +74,10 @@ export async function processOutboxOnce(
   const workerId = opts.workerId ?? 'worker-inmem';
 
   for (const record of outbox.claimDue(now, { workerId, leaseMs: opts.leaseMs })) {
+    const fence = { workerId, claimToken: record.claimToken! };
     const target = resolveTarget(record.deviceId);
     if (target === null) {
-      outbox.recordResult(record.id, 'terminal', now, 'no target/device');
+      outbox.recordResult(record.id, 'terminal', now, fence, 'no target/device');
       summary.failed += 1;
       continue;
     }
@@ -93,7 +94,8 @@ export async function processOutboxOnce(
     }
 
     const outcome = classifyPushOutcome(status);
-    outbox.recordResult(record.id, outcome, now, reason);
+    const { won } = outbox.recordResult(record.id, outcome, now, fence, reason);
+    if (!won) continue; // our lease was reclaimed; another worker owns the outcome
     if (outcome === 'delivered') summary.delivered += 1;
     else if (outcome === 'retryable') summary.retried += 1;
     else summary.failed += 1;

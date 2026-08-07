@@ -27,6 +27,6 @@ final class PushRegistrationManager {
         let hex = token.map { String(format: "%02x", $0) }.joined()
         let client = session.makeClient()
         let deviceToken = try await client.registerDevice(apnsToken: hex, environment: apnsEnvironment)
-        session.store(deviceToken: deviceToken)
+        try session.store(deviceToken: deviceToken)
     }
 }

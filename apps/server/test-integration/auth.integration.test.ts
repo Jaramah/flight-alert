@@ -89,10 +89,19 @@ test('revocation blocks further authentication', async () => {
   assert.equal(after.statusCode, 401);
 });
 
-test('unique-enqueue race: re-registering the same APNs token+env rotates, not duplicates', async () => {
-  const t1 = await registerDevice();
-  const t2 = await registerDevice(); // same apnsToken+environment
-  assert.notEqual(t1, t2);
+test('re-registering a known APNs token does NOT rotate the bearer (409, use rotate)', async () => {
+  const token = await registerDevice();
+  // Second unauthenticated registration of the same token+env is refused, not rotated.
+  const again = await app.inject({
+    method: 'POST',
+    url: '/v1/devices',
+    payload: { apnsToken: 'apns-abc', environment: 'production' },
+  });
+  assert.equal(again.statusCode, 409);
+  // The original bearer still works — it was not invalidated by the re-registration.
+  const stillValid = await app.inject({ method: 'GET', url: '/v1/subscriptions', headers: auth(token) });
+  assert.equal(stillValid.statusCode, 200);
+
   const { rows } = await pool.query(`SELECT count(*)::int AS n FROM devices WHERE apns_token='apns-abc'`);
-  assert.equal(rows[0].n, 1, 'one device row, credential rotated');
+  assert.equal(rows[0].n, 1, 'still one device row');
 });

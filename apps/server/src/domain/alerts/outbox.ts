@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { AlertEvent } from './types.ts';
 
 export type OutboxStatus = 'pending' | 'delivering' | 'delivered' | 'failed';
@@ -19,6 +20,8 @@ export interface OutboxRecord {
   nextAttemptAt: number;
   /** Worker id holding the current claim (while status = delivering). */
   workerId: string | null;
+  /** Unique token for the current claim; fences result writes against a stale worker. */
+  claimToken: string | null;
   /** Epoch ms when the current claim was taken. */
   claimedAt: number | null;
   /** Epoch ms when the claim lease expires; a delivering row past this is reclaimable. */
@@ -95,6 +98,7 @@ export class InMemoryOutbox {
       maxAttempts: params.maxAttempts ?? 6,
       nextAttemptAt: params.now,
       workerId: null,
+      claimToken: null,
       claimedAt: null,
       leaseExpiresAt: null,
       lastError: null,
@@ -117,30 +121,64 @@ export class InMemoryOutbox {
     const claimed: OutboxRecord[] = [];
     for (const record of this.byId.values()) {
       if (claimed.length >= limit) break;
-      const duePending = record.status === 'pending' && record.nextAttemptAt <= now;
       const lapsedLease =
         record.status === 'delivering' &&
         record.leaseExpiresAt !== null &&
         record.leaseExpiresAt <= now;
+      // Reap crash-loop-exhausted rows instead of reclaiming forever (max_attempts bypass).
+      if (lapsedLease && record.attempts >= record.maxAttempts) {
+        record.status = 'failed';
+        record.lastError = 'exhausted (crash loop)';
+        record.workerId = null;
+        record.claimToken = null;
+        record.claimedAt = null;
+        record.leaseExpiresAt = null;
+        continue;
+      }
+      const duePending = record.status === 'pending' && record.nextAttemptAt <= now;
       if (duePending || lapsedLease) {
         record.status = 'delivering';
         record.attempts += 1;
         record.workerId = opts.workerId;
+        record.claimToken = randomUUID();
         record.claimedAt = now;
         record.leaseExpiresAt = now + leaseMs;
-        claimed.push(record);
+        // Return a SNAPSHOT copy: the caller must retain the token/worker at claim time so a
+        // later fence check compares against the live record (which a reclaim will have moved).
+        claimed.push({ ...record });
       }
     }
     return claimed;
   }
 
-  /** Record the result of a delivery attempt and transition the record's lifecycle. */
-  recordResult(id: string, outcome: DeliveryOutcome, now: number, error?: string): OutboxRecord {
+  /**
+   * Record the result of a delivery attempt, FENCED by the claim. If `fence` is supplied,
+   * the write wins only when the record is still `delivering` under the same worker/token —
+   * so a stale worker whose lease was reclaimed cannot overwrite the reclaiming worker's
+   * outcome. Returns whether the write won.
+   */
+  recordResult(
+    id: string,
+    outcome: DeliveryOutcome,
+    now: number,
+    fence?: { workerId: string; claimToken: string },
+    error?: string,
+  ): { record: OutboxRecord; won: boolean } {
     const record = this.byId.get(id);
     if (record === undefined) throw new Error(`Unknown outbox record ${id}`);
 
+    if (
+      fence !== undefined &&
+      (record.status !== 'delivering' ||
+        record.workerId !== fence.workerId ||
+        record.claimToken !== fence.claimToken)
+    ) {
+      return { record, won: false };
+    }
+
     // Any resolution releases the claim lease.
     record.workerId = null;
+    record.claimToken = null;
     record.claimedAt = null;
     record.leaseExpiresAt = null;
 
@@ -165,7 +203,7 @@ export class InMemoryOutbox {
         }
         break;
     }
-    return record;
+    return { record, won: true };
   }
 
   get(id: string): OutboxRecord | undefined {

@@ -125,6 +125,33 @@ test('claimDue leases records so a concurrent claim cannot double-send', () => {
   assert.equal(firstWorker[0]!.workerId, 'w1');
 });
 
+test('a stale worker cannot overwrite a reclaiming worker (in-memory fencing)', () => {
+  const outbox = new InMemoryOutbox();
+  outbox.enqueue({ alert: alert('k1'), subscriptionId: 's', deviceId: 'd', now: 0 });
+  const [w1] = outbox.claimDue(0, { workerId: 'W1', leaseMs: 30_000 });
+  // Lease expires; W2 reclaims and delivers.
+  const [w2] = outbox.claimDue(31_000, { workerId: 'W2', leaseMs: 30_000 });
+  assert.notEqual(w1!.claimToken, w2!.claimToken);
+  const w2res = outbox.recordResult(w2!.id, 'delivered', 31_000, { workerId: 'W2', claimToken: w2!.claimToken! });
+  assert.equal(w2res.won, true);
+  // W1 returns late with its stale token → wins nothing, state stays delivered.
+  const w1res = outbox.recordResult(w1!.id, 'terminal', 40_000, { workerId: 'W1', claimToken: w1!.claimToken! });
+  assert.equal(w1res.won, false);
+  assert.equal(outbox.get(w1!.id)!.status, 'delivered');
+});
+
+test('crash-loop exhaustion reaps to failed at max_attempts (in-memory)', () => {
+  const outbox = new InMemoryOutbox();
+  outbox.enqueue({ alert: alert('k1'), subscriptionId: 's', deviceId: 'd', now: 0, maxAttempts: 2 });
+  // Claim twice without recording (worker keeps dying); each reclaim is an attempt.
+  outbox.claimDue(0, { workerId: 'c', leaseMs: 10_000 });
+  outbox.claimDue(20_000, { workerId: 'c', leaseMs: 10_000 });
+  // Now attempts == 2 == max; the next reclaim reaps it instead of claiming.
+  const next = outbox.claimDue(40_000, { workerId: 'c', leaseMs: 10_000 });
+  assert.equal(next.length, 0);
+  assert.equal(outbox.get('ob_1')!.status, 'failed');
+});
+
 test('an expired lease is reclaimable (crash-after-claim recovery, finding 1)', () => {
   const outbox = new InMemoryOutbox();
   outbox.enqueue({ alert: alert('k1'), subscriptionId: 's', deviceId: 'd', now: 0 });

@@ -36,3 +36,25 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.jarasoh.flightalert
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
+  FlightAlertTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: FlightAlertTests
+    dependencies:
+      - target: FlightAlert
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jarasoh.flightalert.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  FlightAlert:
+    build:
+      targets:
+        FlightAlert: all
+        FlightAlertTests: [test]
+    test:
+      targets:
+        - FlightAlertTests
+    run:
+      config: Debug

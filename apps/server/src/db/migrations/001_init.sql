@@ -88,7 +88,11 @@ CREATE TABLE IF NOT EXISTS alerts (
   next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   -- Lease-based claim: a delivering row past its lease_expires_at was abandoned (worker
   -- died after claiming) and is reclaimable — no alert is stuck forever (finding: crash-after-claim).
+  -- claim_token fences result writes: recordResult only wins with a compare-and-set on
+  -- (id, status='delivering', worker_id, claim_token), so a stale worker whose lease was
+  -- reclaimed cannot overwrite the reclaiming worker's outcome.
   worker_id       TEXT,
+  claim_token     TEXT,
   claimed_at      TIMESTAMPTZ,
   lease_expires_at TIMESTAMPTZ,
   last_error      TEXT,

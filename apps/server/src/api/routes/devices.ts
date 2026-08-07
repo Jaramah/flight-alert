@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { DeviceRow, PgRepository } from '../../db/repository.ts';
+import { FixedWindowRateLimiter } from '../rateLimit.ts';
 
 /** Extract and verify the bearer token, returning the device or sending 401. */
 export async function requireDevice(
@@ -27,8 +28,13 @@ interface RegisterBody {
 
 /** Device registration + credential lifecycle. */
 export async function registerDeviceRoutes(app: FastifyInstance, repo: PgRepository): Promise<void> {
-  // Registration bootstraps the credential, so it is the one unauthenticated write.
+  // Abuse boundary on the one unauthenticated write: cap registrations per client per window.
+  const limiter = new FixedWindowRateLimiter(20, 60_000);
+
   app.post<{ Body: RegisterBody }>('/v1/devices', async (request, reply) => {
+    if (!limiter.allow(request.ip, Date.now())) {
+      return reply.status(429).send({ error: 'too many registrations; retry later' });
+    }
     const { apnsToken, environment } = request.body ?? {};
     if (apnsToken === undefined || apnsToken.trim() === '') {
       return reply.status(400).send({ error: 'apnsToken is required' });
@@ -36,7 +42,16 @@ export async function registerDeviceRoutes(app: FastifyInstance, repo: PgReposit
     if (environment !== 'sandbox' && environment !== 'production') {
       return reply.status(400).send({ error: 'environment must be "sandbox" or "production"' });
     }
-    const { deviceId, bearerToken } = await repo.registerDevice(apnsToken, environment);
+    const { deviceId, bearerToken, created } = await repo.registerDevice(apnsToken, environment);
+    if (!created) {
+      // Known device: do NOT hand a fresh bearer to an unauthenticated caller. Recovery of
+      // a lost bearer requires the authenticated rotate endpoint (or a genuinely new APNs
+      // token, which registers as a new device).
+      return reply.status(409).send({
+        deviceId,
+        error: 'device already registered; use authenticated POST /v1/devices/rotate to refresh the bearer',
+      });
+    }
     return reply.status(201).send({ deviceId, deviceToken: bearerToken });
   });
 

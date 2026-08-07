@@ -1,7 +1,7 @@
 import type pg from 'pg';
 import { generateDeviceCredential, hashToken } from '../api/auth.ts';
 import { applySnapshot } from '../domain/alerts/engine.ts';
-import { backoffMs, type DeliveryOutcome } from '../domain/alerts/outbox.ts';
+import type { DeliveryOutcome } from '../domain/alerts/outbox.ts';
 import type { FlightAlertState } from '../domain/alerts/types.ts';
 import { TERMINAL_STATUSES, type NormalizedFlight } from '../domain/model.ts';
 
@@ -34,6 +34,9 @@ export interface ClaimedAlertRow {
   payload: unknown;
   attempts: number;
   maxAttempts: number;
+  /** Owner of the claim — pass both back to recordResult to fence the write. */
+  workerId: string;
+  claimToken: string;
 }
 
 /**
@@ -51,22 +54,34 @@ export class PgRepository {
 
   // ---- Devices / auth -------------------------------------------------------
 
-  /** Register (or re-register) a device; returns the one-time bearer token. */
+  /**
+   * Register a device. A genuinely new (apns_token, environment) is created and gets a
+   * one-time bearer. Re-registration of a KNOWN token does NOT rotate the existing bearer
+   * (that would let an unauthenticated caller hijack an installed device); it returns
+   * `created: false` with no token, and the caller must use the authenticated
+   * `rotateDevice` to refresh a bearer they already hold. Concurrency-safe via
+   * `ON CONFLICT DO NOTHING` — exactly one racing insert wins.
+   */
   async registerDevice(
     apnsToken: string,
     environment: 'sandbox' | 'production',
-  ): Promise<{ deviceId: string; bearerToken: string }> {
+  ): Promise<{ deviceId: string; bearerToken: string | null; created: boolean }> {
     const { token, tokenHash } = generateDeviceCredential();
-    const { rows } = await this.pool.query(
+    const inserted = await this.pool.query(
       `INSERT INTO devices (auth_token_hash, apns_token, environment)
        VALUES ($1, $2, $3)
-       ON CONFLICT (apns_token, environment)
-       DO UPDATE SET auth_token_hash = EXCLUDED.auth_token_hash,
-                     token_updated_at = now(), revoked_at = NULL
+       ON CONFLICT (apns_token, environment) DO NOTHING
        RETURNING id`,
       [tokenHash, apnsToken, environment],
     );
-    return { deviceId: rows[0].id, bearerToken: token };
+    if (inserted.rows.length > 0) {
+      return { deviceId: inserted.rows[0].id, bearerToken: token, created: true };
+    }
+    const existing = await this.pool.query(
+      `SELECT id FROM devices WHERE apns_token = $1 AND environment = $2`,
+      [apnsToken, environment],
+    );
+    return { deviceId: existing.rows[0].id, bearerToken: null, created: false };
   }
 
   /** Resolve a bearer token to a live (non-revoked) device, or null. */
@@ -253,22 +268,36 @@ export class PgRepository {
     const now = opts.now ?? new Date().toISOString();
     const leaseMs = opts.leaseMs ?? 60_000;
     const limit = opts.limit ?? 100;
+
+    // Reap crash-loop-exhausted rows first (only touches delivering rows past their lease
+    // that already hit max_attempts — never a claimable row).
+    await this.reapExhausted(now);
+
+    // Claim due work under a fresh per-row token. The CTE form runs the locking SELECT once
+    // and joins the UPDATE to it — the canonical race-free SKIP LOCKED dequeue (the
+    // `id IN (SELECT … FOR UPDATE SKIP LOCKED)` form can re-scan under concurrency and drop a
+    // row). Exhausted rows are excluded by attempts < max_attempts.
     const { rows } = await this.pool.query(
-      `UPDATE alerts a SET
-         status = 'delivering',
-         worker_id = $1,
-         claimed_at = $2::timestamptz,
-         lease_expires_at = $2::timestamptz + make_interval(secs => $3::float8 / 1000.0),
-         attempts = attempts + 1
-       WHERE a.id IN (
+      `WITH due AS (
          SELECT id FROM alerts
-         WHERE (status = 'pending'    AND next_attempt_at  <= $2::timestamptz)
-            OR (status = 'delivering' AND lease_expires_at <= $2::timestamptz)
+         WHERE attempts < max_attempts
+           AND ((status = 'pending'    AND next_attempt_at  <= $2::timestamptz)
+             OR (status = 'delivering' AND lease_expires_at <= $2::timestamptz))
          ORDER BY next_attempt_at
          FOR UPDATE SKIP LOCKED
          LIMIT $4
        )
-       RETURNING id, flight_id, subscription_id, type, dedupe_key, payload, attempts, max_attempts,
+       UPDATE alerts a SET
+         status = 'delivering',
+         worker_id = $1,
+         claim_token = gen_random_uuid()::text,
+         claimed_at = $2::timestamptz,
+         lease_expires_at = $2::timestamptz + make_interval(secs => $3::float8 / 1000.0),
+         attempts = attempts + 1
+       FROM due
+       WHERE a.id = due.id
+       RETURNING a.id, a.flight_id, a.subscription_id, a.type, a.dedupe_key, a.payload,
+         a.attempts, a.max_attempts, a.worker_id, a.claim_token,
          (SELECT device_id FROM subscriptions s WHERE s.id = a.subscription_id) AS device_id`,
       [workerId, now, leaseMs, limit],
     );
@@ -280,51 +309,74 @@ export class PgRepository {
       payload: r.payload,
       attempts: r.attempts,
       maxAttempts: r.max_attempts,
+      workerId: r.worker_id,
+      claimToken: r.claim_token,
     }));
   }
 
-  /** Record a delivery attempt's outcome and transition the outbox row. */
+  /**
+   * Mark crash-loop-exhausted rows failed: a `delivering` row past its lease whose attempts
+   * already reached max_attempts is never reclaimed again (enforces the cap on the crash-only
+   * path that never reaches recordResult). Returns how many were reaped.
+   */
+  async reapExhausted(now?: string): Promise<number> {
+    const ts = now ?? new Date().toISOString();
+    const { rowCount } = await this.pool.query(
+      `UPDATE alerts SET status='failed', last_error='exhausted (crash loop)',
+         worker_id=NULL, claim_token=NULL, claimed_at=NULL, lease_expires_at=NULL
+       WHERE status='delivering' AND lease_expires_at <= $1::timestamptz AND attempts >= max_attempts`,
+      [ts],
+    );
+    return rowCount ?? 0;
+  }
+
+  /**
+   * Record a delivery attempt's outcome, FENCED by the claim. The write wins only if the
+   * row is still `delivering` under this worker + claim token. A stale worker whose lease
+   * was reclaimed changes zero rows and cannot overwrite the reclaiming worker's outcome.
+   * Returns whether the write won.
+   */
   async recordResult(
     id: string,
     outcome: DeliveryOutcome,
+    fence: { workerId: string; claimToken: string },
     opts: { now?: string; apnsStatus?: number; error?: string } = {},
-  ): Promise<void> {
+  ): Promise<boolean> {
     const now = opts.now ?? new Date().toISOString();
+    const fenceSql = `id=$1 AND status='delivering' AND worker_id=$2 AND claim_token=$3`;
+
     if (outcome === 'delivered') {
-      await this.pool.query(
-        `UPDATE alerts SET status='delivered', delivered_at=$2::timestamptz, apns_status=$3,
-           worker_id=NULL, claimed_at=NULL, lease_expires_at=NULL, last_error=NULL WHERE id=$1`,
-        [id, now, opts.apnsStatus ?? 200],
+      const { rowCount } = await this.pool.query(
+        `UPDATE alerts SET status='delivered', delivered_at=$4::timestamptz, apns_status=$5,
+           worker_id=NULL, claim_token=NULL, claimed_at=NULL, lease_expires_at=NULL, last_error=NULL
+         WHERE ${fenceSql}`,
+        [id, fence.workerId, fence.claimToken, now, opts.apnsStatus ?? 200],
       );
-      return;
+      return (rowCount ?? 0) > 0;
     }
     if (outcome === 'terminal' || outcome === 'prune') {
-      await this.pool.query(
-        `UPDATE alerts SET status='failed', apns_status=$3, last_error=$4,
-           worker_id=NULL, claimed_at=NULL, lease_expires_at=NULL WHERE id=$1`,
-        [id, now, opts.apnsStatus ?? null, opts.error ?? outcome],
+      const { rowCount } = await this.pool.query(
+        `UPDATE alerts SET status='failed', apns_status=$4, last_error=$5,
+           worker_id=NULL, claim_token=NULL, claimed_at=NULL, lease_expires_at=NULL
+         WHERE ${fenceSql}`,
+        [id, fence.workerId, fence.claimToken, opts.apnsStatus ?? null, opts.error ?? outcome],
       );
-      return;
+      return (rowCount ?? 0) > 0;
     }
-    // retryable: back off, or fail if attempts exhausted.
-    const { rows } = await this.pool.query(`SELECT attempts, max_attempts FROM alerts WHERE id=$1`, [id]);
-    const attempts = rows[0].attempts as number;
-    const maxAttempts = rows[0].max_attempts as number;
-    if (attempts >= maxAttempts) {
-      await this.pool.query(
-        `UPDATE alerts SET status='failed', apns_status=$3, last_error=$4,
-           worker_id=NULL, claimed_at=NULL, lease_expires_at=NULL WHERE id=$1`,
-        [id, now, opts.apnsStatus ?? null, opts.error ?? 'exhausted'],
-      );
-    } else {
-      await this.pool.query(
-        `UPDATE alerts SET status='pending',
-           next_attempt_at = $2::timestamptz + make_interval(secs => $3::float8 / 1000.0),
-           worker_id=NULL, claimed_at=NULL, lease_expires_at=NULL, apns_status=$4, last_error=$5
-         WHERE id=$1`,
-        [id, now, backoffMs(attempts), opts.apnsStatus ?? null, opts.error ?? 'retryable'],
-      );
-    }
+    // retryable: fenced single-statement CAS. attempts (already incremented at claim) decides
+    // whether this becomes failed (exhausted) or pending with backoff. Backoff mirrors backoffMs.
+    const { rowCount } = await this.pool.query(
+      `UPDATE alerts SET
+         status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+         next_attempt_at = CASE WHEN attempts < max_attempts
+           THEN $4::timestamptz + make_interval(secs => LEAST(30 * power(2, attempts - 1)::float8, 3600))
+           ELSE next_attempt_at END,
+         worker_id=NULL, claim_token=NULL, claimed_at=NULL, lease_expires_at=NULL,
+         apns_status=$5, last_error=$6
+       WHERE ${fenceSql}`,
+      [id, fence.workerId, fence.claimToken, now, opts.apnsStatus ?? null, opts.error ?? 'retryable'],
+    );
+    return (rowCount ?? 0) > 0;
   }
 
   /** Test/ops helper: counts of outbox rows by status for a flight. */
