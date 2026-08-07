@@ -1,5 +1,6 @@
 import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { buildApp } from '../src/api/server.ts';
@@ -131,4 +132,67 @@ test('a challenge is only issued for a known device', async () => {
     payload: { apnsToken: 'never-registered', environment: ENV },
   });
   assert.equal(res.statusCode, 404);
+});
+
+// --- Atomicity of consume + rotate + success-audit (repo-level, real transactions) ---
+
+async function seedDeviceWithChallenge(): Promise<{ deviceId: string; oldBearer: string; challenge: string }> {
+  const reg = await repo.registerDevice(TOK, ENV);
+  const challenge = randomUUID();
+  await repo.createRecoveryChallenge({
+    challenge,
+    apnsToken: TOK,
+    environment: ENV,
+    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+  });
+  return { deviceId: reg.deviceId, oldBearer: reg.bearerToken!, challenge };
+}
+
+test('audit-insert failure rolls back the challenge AND the credential rotation', async () => {
+  const { deviceId, oldBearer, challenge } = await seedDeviceWithChallenge();
+
+  await assert.rejects(
+    () =>
+      repo.recoverWithChallenge(
+        { challenge, apnsToken: TOK, environment: ENV, clientIp: '1.2.3.4' },
+        { auditWriter: async () => { throw new Error('audit boom'); } },
+      ),
+    /audit boom/,
+  );
+
+  // Challenge NOT consumed.
+  const chal = await pool.query('SELECT count(*)::int n FROM recovery_challenges WHERE challenge=$1', [challenge]);
+  assert.equal(chal.rows[0].n, 1, 'challenge remains');
+  // Old credential still valid (no rotation committed).
+  assert.equal((await repo.authenticate(oldBearer))?.id, deviceId, 'old bearer still works');
+  // No success audit row.
+  assert.equal((await repo.recoveryEventCounts(TOK))['recovered'] ?? 0, 0);
+});
+
+test('successful recovery commits consumption, rotation, and exactly one audit row together', async () => {
+  const { oldBearer, challenge } = await seedDeviceWithChallenge();
+
+  const res = await repo.recoverWithChallenge({ challenge, apnsToken: TOK, environment: ENV, clientIp: '9.9.9.9' });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+
+  // Challenge consumed.
+  const chal = await pool.query('SELECT count(*)::int n FROM recovery_challenges WHERE challenge=$1', [challenge]);
+  assert.equal(chal.rows[0].n, 0);
+  // Old bearer invalid, new bearer valid.
+  assert.equal(await repo.authenticate(oldBearer), null);
+  assert.ok((await repo.authenticate(res.bearerToken)) !== null);
+  // Exactly one success audit row.
+  assert.equal((await repo.recoveryEventCounts(TOK))['recovered'], 1);
+});
+
+test('concurrent recovery commits exactly one winner and exactly one success audit row', async () => {
+  const { challenge } = await seedDeviceWithChallenge();
+
+  const [a, b] = await Promise.all([
+    repo.recoverWithChallenge({ challenge, apnsToken: TOK, environment: ENV, clientIp: 'a' }),
+    repo.recoverWithChallenge({ challenge, apnsToken: TOK, environment: ENV, clientIp: 'b' }),
+  ]);
+  assert.equal([a, b].filter((r) => r.ok).length, 1, 'exactly one winner');
+  assert.equal((await repo.recoveryEventCounts(TOK))['recovered'], 1, 'exactly one audit row');
 });

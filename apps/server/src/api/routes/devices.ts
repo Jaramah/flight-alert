@@ -127,12 +127,13 @@ export async function registerDeviceRoutes(
         return reply.status(403).send({ error: verdict.reason ?? 'attestation verification failed' });
       }
 
-      const result = await repo.recoverWithChallenge({ challenge, apnsToken, environment });
+      // The SUCCESS audit is written inside recoverWithChallenge's transaction (atomic with
+      // challenge consumption + rotation). Only the rejection audit is a separate write.
+      const result = await repo.recoverWithChallenge({ challenge, apnsToken, environment, clientIp: request.ip });
       if (!result.ok) {
         await repo.logRecoveryEvent({ apnsToken, environment, outcome: 'rejected', reason: result.reason, clientIp: request.ip });
         return reply.status(409).send({ error: result.reason });
       }
-      await repo.logRecoveryEvent({ apnsToken, environment, outcome: 'recovered', deviceId: result.deviceId, clientIp: request.ip });
       return reply.status(200).send({ deviceId: result.deviceId, deviceToken: result.bearerToken });
     },
   );

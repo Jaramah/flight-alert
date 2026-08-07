@@ -144,9 +144,11 @@ export class PgRepository {
    * and the new one issued together, or not at all.
    */
   async recoverWithChallenge(
-    params: { challenge: string; apnsToken: string; environment: string; now?: string },
+    params: { challenge: string; apnsToken: string; environment: string; clientIp?: string; now?: string },
+    opts: { auditWriter?: (client: pg.PoolClient, ctx: RecoveryAuditContext) => Promise<void> } = {},
   ): Promise<{ ok: true; deviceId: string; bearerToken: string } | { ok: false; reason: string }> {
     const now = params.now ?? new Date().toISOString();
+    const auditWriter = opts.auditWriter ?? defaultRecoveryAuditWriter;
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -158,7 +160,7 @@ export class PgRepository {
         [params.challenge, params.apnsToken, params.environment, now],
       );
       if (consumed.rows.length === 0) {
-        await client.query('COMMIT');
+        await client.query('ROLLBACK');
         return { ok: false, reason: 'invalid, expired, or already-used challenge' };
       }
       // Rotate the device's credential (revoke old + issue new atomically).
@@ -173,6 +175,15 @@ export class PgRepository {
         await client.query('ROLLBACK');
         return { ok: false, reason: 'unknown device' };
       }
+      // Write the SUCCESS audit row in the SAME transaction — challenge consumption, credential
+      // rotation, and the audit either all commit or all roll back. A failed audit write must
+      // not leave the old bearer invalidated with no record and no new bearer delivered.
+      await auditWriter(client, {
+        deviceId: updated.rows[0].id,
+        apnsToken: params.apnsToken,
+        environment: params.environment,
+        clientIp: params.clientIp ?? null,
+      });
       await client.query('COMMIT');
       return { ok: true, deviceId: updated.rows[0].id, bearerToken: token };
     } catch (err) {
@@ -494,6 +505,23 @@ export class PgRepository {
     const { rows } = await this.pool.query(`SELECT observation_version FROM flights WHERE id=$1`, [flightId]);
     return rows.length ? Number(rows[0].observation_version) : 0;
   }
+}
+
+/** Context for the in-transaction success-audit write. */
+export interface RecoveryAuditContext {
+  deviceId: string;
+  apnsToken: string;
+  environment: string;
+  clientIp: string | null;
+}
+
+/** Default success-audit writer: one `recovered` row, on the SAME client/transaction. */
+async function defaultRecoveryAuditWriter(client: pg.PoolClient, ctx: RecoveryAuditContext): Promise<void> {
+  await client.query(
+    `INSERT INTO recovery_events (device_id, apns_token, environment, outcome, reason, client_ip)
+     VALUES ($1, $2, $3, 'recovered', NULL, $4)`,
+    [ctx.deviceId, ctx.apnsToken, ctx.environment, ctx.clientIp],
+  );
 }
 
 /** Reconstruct the engine's FlightAlertState from a locked flights row. */
