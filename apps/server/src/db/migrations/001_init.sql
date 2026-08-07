@@ -109,3 +109,28 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE INDEX IF NOT EXISTS alerts_claimable_idx
   ON alerts (next_attempt_at)
   WHERE status IN ('pending', 'delivering');
+
+-- Single-use, short-lived challenges for attestation-gated bearer recovery. Consumed
+-- atomically (DELETE ... RETURNING) so a replayed or concurrent recovery cannot reuse one.
+CREATE TABLE IF NOT EXISTS recovery_challenges (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  challenge   TEXT NOT NULL UNIQUE,
+  apns_token  TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  expires_at  TIMESTAMPTZ NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Audit trail for recovery attempts (success and failure), for abuse investigation.
+CREATE TABLE IF NOT EXISTS recovery_events (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  device_id   UUID REFERENCES devices (id) ON DELETE SET NULL,
+  apns_token  TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  outcome     TEXT NOT NULL,   -- issued_challenge | recovered | rejected
+  reason      TEXT,
+  client_ip   TEXT,
+  at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS recovery_events_token_idx ON recovery_events (apns_token, at DESC);

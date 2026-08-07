@@ -111,6 +111,105 @@ export class PgRepository {
     await this.pool.query(`UPDATE devices SET revoked_at = now() WHERE id = $1`, [deviceId]);
   }
 
+  // ---- Attestation-gated recovery ------------------------------------------
+
+  /** True if a device exists for this APNs token + environment (recovery is only for known devices). */
+  async deviceExists(apnsToken: string, environment: string): Promise<boolean> {
+    const { rows } = await this.pool.query(
+      `SELECT 1 FROM devices WHERE apns_token = $1 AND environment = $2`,
+      [apnsToken, environment],
+    );
+    return rows.length > 0;
+  }
+
+  /** Store a single-use recovery challenge with an expiry. */
+  async createRecoveryChallenge(params: {
+    challenge: string;
+    apnsToken: string;
+    environment: string;
+    expiresAt: string;
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO recovery_challenges (challenge, apns_token, environment, expires_at)
+       VALUES ($1, $2, $3, $4::timestamptz)`,
+      [params.challenge, params.apnsToken, params.environment, params.expiresAt],
+    );
+  }
+
+  /**
+   * Atomically consume a valid challenge and rotate the matching device's credential, issuing
+   * exactly one new bearer. The challenge is consumed with `DELETE ... RETURNING` so a replay
+   * or a concurrent second call finds nothing to consume and is rejected. Returns the new
+   * bearer, or a rejection reason. All in one transaction — old credential is revoked/replaced
+   * and the new one issued together, or not at all.
+   */
+  async recoverWithChallenge(
+    params: { challenge: string; apnsToken: string; environment: string; now?: string },
+  ): Promise<{ ok: true; deviceId: string; bearerToken: string } | { ok: false; reason: string }> {
+    const now = params.now ?? new Date().toISOString();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Consume the challenge (single-use, unexpired, matching the claimed token/env).
+      const consumed = await client.query(
+        `DELETE FROM recovery_challenges
+         WHERE challenge = $1 AND apns_token = $2 AND environment = $3 AND expires_at > $4::timestamptz
+         RETURNING id`,
+        [params.challenge, params.apnsToken, params.environment, now],
+      );
+      if (consumed.rows.length === 0) {
+        await client.query('COMMIT');
+        return { ok: false, reason: 'invalid, expired, or already-used challenge' };
+      }
+      // Rotate the device's credential (revoke old + issue new atomically).
+      const { token, tokenHash } = generateDeviceCredential();
+      const updated = await client.query(
+        `UPDATE devices SET auth_token_hash = $3, token_updated_at = $4::timestamptz, revoked_at = NULL
+         WHERE apns_token = $1 AND environment = $2
+         RETURNING id`,
+        [params.apnsToken, params.environment, tokenHash, now],
+      );
+      if (updated.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'unknown device' };
+      }
+      await client.query('COMMIT');
+      return { ok: true, deviceId: updated.rows[0].id, bearerToken: token };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Append a recovery audit event. */
+  async logRecoveryEvent(params: {
+    apnsToken: string;
+    environment: string;
+    outcome: 'issued_challenge' | 'recovered' | 'rejected';
+    reason?: string;
+    deviceId?: string;
+    clientIp?: string;
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO recovery_events (device_id, apns_token, environment, outcome, reason, client_ip)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [params.deviceId ?? null, params.apnsToken, params.environment, params.outcome, params.reason ?? null, params.clientIp ?? null],
+    );
+  }
+
+  /** Test/ops helper: count recovery events by outcome for a token. */
+  async recoveryEventCounts(apnsToken: string): Promise<Record<string, number>> {
+    const { rows } = await this.pool.query(
+      `SELECT outcome, count(*)::int n FROM recovery_events WHERE apns_token = $1 GROUP BY outcome`,
+      [apnsToken],
+    );
+    const out: Record<string, number> = {};
+    for (const r of rows) out[r.outcome] = r.n;
+    return out;
+  }
+
   // ---- Subscriptions --------------------------------------------------------
 
   /** Ensure the flight row exists (without touching its alert state). */

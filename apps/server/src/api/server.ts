@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { FlightDataProvider } from '../adapters/provider/FlightDataProvider.ts';
 import type { PgRepository } from '../db/repository.ts';
+import { createAttestationVerifier, type AttestationVerifier } from './attestation.ts';
 import { registerFlightRoutes } from './routes/flights.ts';
 import { registerDeviceRoutes } from './routes/devices.ts';
 import { registerSubscriptionRoutes } from './routes/subscriptions.ts';
@@ -9,6 +10,8 @@ export interface BuildAppDeps {
   provider: FlightDataProvider;
   /** Data layer. When omitted, device/subscription routes return 501 (dev without a DB). */
   repository?: PgRepository;
+  /** Attestation verifier for recovery. Defaults to the fail-closed production verifier. */
+  attestation?: AttestationVerifier;
   logLevel?: string;
 }
 
@@ -24,7 +27,8 @@ export async function buildApp(deps: BuildAppDeps): Promise<FastifyInstance> {
   await registerFlightRoutes(app, deps.provider);
 
   if (deps.repository !== undefined) {
-    await registerDeviceRoutes(app, deps.repository);
+    const attestation = deps.attestation ?? createAttestationVerifier();
+    await registerDeviceRoutes(app, deps.repository, attestation);
     await registerSubscriptionRoutes(app, deps.repository, deps.provider);
   } else {
     const notImplemented = async (): Promise<never> => {
