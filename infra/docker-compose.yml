@@ -1,0 +1,23 @@
+# Local Postgres for development. Not for production.
+#   docker compose -f infra/docker-compose.yml up -d
+#   psql "postgres://flightalert:flightalert@localhost:5432/flightalert" \
+#     -f ../apps/server/src/db/migrations/001_init.sql
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: flightalert
+      POSTGRES_PASSWORD: flightalert
+      POSTGRES_DB: flightalert
+    ports:
+      - "5432:5432"
+    volumes:
+      - flightalert_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flightalert"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  flightalert_pg:
