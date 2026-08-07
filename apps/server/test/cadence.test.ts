@@ -17,10 +17,12 @@ function flight(overrides: Partial<NormalizedFlight> = {}): NormalizedFlight {
     departure: {
       airportIata: 'SFO', terminal: null, gate: null,
       scheduledUtc: DEP, estimatedUtc: null, actualUtc: null, delayMinutes: null,
+      scheduledLocalDate: '2026-08-28', timezone: 'America/Los_Angeles',
     },
     arrival: {
       airportIata: 'LHR', terminal: null, gate: null,
       scheduledUtc: '2026-08-29T02:00:00.000Z', estimatedUtc: null, actualUtc: null, delayMinutes: null,
+      scheduledLocalDate: '2026-08-28', timezone: 'Europe/London',
     },
     sourceUpdatedAt: DEP,
     observedAt: DEP,

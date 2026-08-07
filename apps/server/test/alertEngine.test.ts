@@ -28,6 +28,8 @@ function snap(overrides: {
       estimatedUtc: null,
       actualUtc: null,
       delayMinutes: overrides.delayMinutes ?? null,
+      scheduledLocalDate: '2026-08-28',
+      timezone: 'America/Los_Angeles',
     },
     arrival: {
       airportIata: 'LHR',
@@ -37,6 +39,8 @@ function snap(overrides: {
       estimatedUtc: null,
       actualUtc: null,
       delayMinutes: null,
+      scheduledLocalDate: '2026-08-28',
+      timezone: 'Europe/London',
     },
     sourceUpdatedAt: overrides.sourceUpdatedAt,
     observedAt: overrides.sourceUpdatedAt,
@@ -134,14 +138,72 @@ test('out-of-order / stale snapshot is rejected and produces no alerts', () => {
   assert.equal(stale.state.lastNotifiedGate, 'A10', 'stale data must not mutate state');
 });
 
-test('equal watermark timestamp is treated as stale (idempotent redelivery)', () => {
+test('equal timestamp with identical content is rejected (idempotent redelivery)', () => {
   const first = applySnapshot(initialAlertState(), snap({
     sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
     gate: 'A10',
   }));
   const same = applySnapshot(first.state, snap({
     sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
-    gate: 'A15',
+    gate: 'A10',
   }));
   assert.equal(same.accepted, false);
+  assert.deepEqual(same.alerts, []);
+});
+
+test('equal timestamp with CHANGED content is applied (content tie-breaker)', () => {
+  const first = applySnapshot(initialAlertState(), snap({
+    sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
+    gate: 'A10',
+  }));
+  // Same coarse vendor timestamp, but the gate actually moved: must not be discarded.
+  const changed = applySnapshot(first.state, snap({
+    sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
+    gate: 'A15',
+  }));
+  assert.equal(changed.accepted, true);
+  assert.equal(changed.alerts.length, 1);
+  assert.equal(changed.alerts[0]!.type, 'GATE_CHANGE');
+});
+
+test('offset and Z representations of the same instant order equal, not stale', () => {
+  const first = applySnapshot(initialAlertState(), snap({
+    sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
+    gate: 'A10',
+  }));
+  // Same instant expressed with a +00:00 offset and changed content → applied.
+  const eq = applySnapshot(first.state, snap({
+    sourceUpdatedAt: '2026-08-28T17:10:00.000+00:00',
+    gate: 'A15',
+  }));
+  assert.equal(eq.accepted, true);
+  assert.equal(eq.alerts[0]!.type, 'GATE_CHANGE');
+});
+
+test('cancellation precedence: a cancelled snapshot emits only CANCELLATION', () => {
+  // Establish a known gate/terminal, then a snapshot that both cancels AND moves gate+terminal.
+  const first = applySnapshot(initialAlertState(), snap({
+    sourceUpdatedAt: '2026-08-28T17:00:00.000Z',
+    gate: 'A10',
+    terminal: 'I',
+  }));
+  const cancelled = applySnapshot(first.state, snap({
+    sourceUpdatedAt: '2026-08-28T17:10:00.000Z',
+    status: 'cancelled',
+    gate: 'B20',
+    terminal: 'G',
+    delayMinutes: 45,
+  }));
+  assert.equal(cancelled.alerts.length, 1, 'only the cancellation should fire');
+  assert.equal(cancelled.alerts[0]!.type, 'CANCELLATION');
+});
+
+test('recurring gate A10 -> A15 -> A10 notifies on every change', () => {
+  let s = applySnapshot(initialAlertState(), snap({ sourceUpdatedAt: '2026-08-28T17:00:00.000Z', gate: 'A10' })).state;
+  const r1 = applySnapshot(s, snap({ sourceUpdatedAt: '2026-08-28T17:05:00.000Z', gate: 'A15' }));
+  s = r1.state;
+  const r2 = applySnapshot(s, snap({ sourceUpdatedAt: '2026-08-28T17:10:00.000Z', gate: 'A10' }));
+  assert.equal(r1.alerts.length, 1);
+  assert.equal(r2.alerts.length, 1, 'return to A10 must still notify (finding 2)');
+  assert.notEqual(r1.alerts[0]!.dedupeKey, r2.alerts[0]!.dedupeKey, 'distinct occurrences → distinct keys');
 });

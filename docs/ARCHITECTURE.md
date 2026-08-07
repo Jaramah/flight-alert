@@ -87,24 +87,36 @@ snapshot. Four MVP alert types:
 
 | Type | Fires when | Remembered state |
 |------|-----------|------------------|
-| **DELAY** | estimated dep/arr shifts vs last-notified estimate by ≥ threshold (e.g. ≥15 min), or delayMinutes crosses a step | last-notified delay bucket |
-| **CANCELLATION** | status → cancelled (one-shot, terminal) | — |
-| **GATE_CHANGE** | departure.gate changes from a known non-null value to a different one (first assignment = optional low-priority) | new gate value in dedupe key |
-| **TERMINAL_CHANGE** | departure.terminal changes similarly | new terminal in dedupe key |
+| **DELAY** | delayMinutes crosses a new step bucket (≥15 min) vs last notified | last-notified delay bucket |
+| **CANCELLATION** | status → cancelled (one-shot, terminal). **Precedence:** a cancelled snapshot emits ONLY this alert; simultaneous gate/terminal/delay changes are absorbed | cancellationNotified flag |
+| **GATE_CHANGE** | departure.gate changes from a known non-null value to a different one (first assignment is silent) | prev→new gate + occurrence token |
+| **TERMINAL_CHANGE** | departure.terminal changes similarly | prev→new terminal + occurrence token |
 
 Calm-by-default: notify on *meaningful change*, never every poll.
 
 ### Stale / out-of-order protection
-Persist `last_applied_source_updated_at` per flight. **Skip any snapshot whose
-`sourceUpdatedAt` ≤ the watermark.** Only watermark-advancing snapshots drive diffs. This
-stops a stale cached vendor response from "un-delaying" a flight and firing a spurious
-recovery alert. Snapshots are still logged; they just don't drive alerts.
+Persist `last_applied_source_updated_at` (watermark) and `last_applied_content_hash` per
+flight. Compare **parsed instants**, not raw strings, so equivalent timestamps that differ
+textually (offsets, fractional seconds, `Z` vs `+00:00`) order correctly. Reject a snapshot
+older than the watermark. A snapshot with the **same** instant as the watermark is rejected
+only if its content hash is unchanged; changed content at an equal timestamp is still
+applied (tie-breaker) so a coarse vendor clock cannot discard a real change. This stops a
+stale cached response from "un-delaying" a flight and firing a spurious recovery.
 
-### Dedupe
-`dedupe_key = hash(flight_id, type, salient_value)` (salient_value = new gate / new
-terminal / delay bucket / "cancelled"). Insert into `alerts` with the UNIQUE constraint
-**before** sending; send APNs only if the insert succeeded → at-most-once per logical
-transition, even across worker retries or concurrency.
+### Occurrence-based dedupe
+`dedupe_key = flight|type|salient|occurrence_token`, where the occurrence token is the
+accepted snapshot's `sourceUpdatedAt` (strictly increasing across accepted snapshots). So a
+recurring change (gate `A10 → A15 → A10`) yields **distinct** keys and each notifies, while
+re-derivation/retry of the same occurrence reuses the key and dedupes.
+
+### Reliable delivery (transactional outbox)
+Alerts are written to an **outbox** (`alerts` table) with a delivery lifecycle
+`pending → delivering → delivered | failed`, `attempts`, and `next_attempt_at`. Enqueue is
+idempotent on `dedupe_key`. A delivery worker claims due rows (`FOR UPDATE SKIP LOCKED`),
+sends via APNs, then classifies the result: **200** → delivered; **429/5xx/network** →
+retryable (return to `pending` with exponential backoff, capped, up to `max_attempts`);
+**410** → mark failed and prune the device token; other 4xx → terminal. A crash, timeout, or
+transient error therefore never loses an alert — the antithesis of insert-before-send.
 
 ## 7. Adaptive polling
 - >24h out: every 6h · 24h–3h: hourly · 3h–arrival window: every 5–10 min · en route:
@@ -115,7 +127,14 @@ transition, even across worker retries or concurrency.
   concurrency cap, exponential backoff, circuit breaker on vendor errors.
 
 ## 8. API (`/v1`, `Authorization: Bearer <device-token>`)
-- `POST /v1/devices` — register/update APNs token → returns device token
+Device auth: `POST /v1/devices` returns a **high-entropy bearer secret** shown to the client
+once; the server stores only its SHA-256 hash and supports rotation + revocation. The APNs
+token and device UUID are never used as credentials. Each device also records its APNs
+**environment** (sandbox for dev, production for TestFlight/App Store), used to route pushes
+to the correct APNs host. If APNs is not fully configured the server fails to start unless
+`APNS_ALLOW_NOOP=1` is set for dev/test.
+
+- `POST /v1/devices` — register/update APNs token + environment → returns device bearer token
 - `GET  /v1/flights/search?flightNumber=&date=` (and/or `?from=&to=&date=`) — normalized candidates, no tracking
 - `POST /v1/subscriptions` — start tracking (creates flight row if new)
 - `GET  /v1/subscriptions` — upcoming list (current normalized state each)

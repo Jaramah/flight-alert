@@ -28,9 +28,12 @@ npm-debug.log*
 .vscode/
 *.swp
 
-# iOS / Xcode
+# iOS / Xcode — the project is generated from project.yml by XcodeGen, so the generated
+# .xcodeproj, generated Info.plist, and build output are not committed.
 apps/ios/**/build/
 apps/ios/**/DerivedData/
+apps/ios/*.xcodeproj
+apps/ios/**/Generated/
 apps/ios/**/*.xcuserstate
 apps/ios/**/xcuserdata/
 Pods/

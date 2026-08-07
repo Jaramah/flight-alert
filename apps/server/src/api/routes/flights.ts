@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { FlightDataProvider } from '../../adapters/provider/FlightDataProvider.ts';
-import type { FlightSearchQuery } from '../../domain/model.ts';
+import { isValidLocalDate, type FlightSearchQuery } from '../../domain/model.ts';
 
 interface SearchQuerystring {
   flightNumber?: string;
@@ -19,8 +19,10 @@ export async function registerFlightRoutes(
     async (request, reply) => {
       const { flightNumber, from, to, date } = request.query;
 
-      if (date === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-        return reply.status(400).send({ error: 'date (YYYY-MM-DD) is required' });
+      if (date === undefined || !isValidLocalDate(date)) {
+        return reply
+          .status(400)
+          .send({ error: 'date must be a valid local departure date (YYYY-MM-DD)' });
       }
       if (flightNumber === undefined && (from === undefined || to === undefined)) {
         return reply

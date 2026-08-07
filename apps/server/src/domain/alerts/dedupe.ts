@@ -1,19 +1,21 @@
 import type { AlertType } from './types.ts';
 
 /**
- * Build a stable dedupe key for one logical alert transition.
+ * Build a dedupe key for ONE occurrence of a transition.
  *
- * The salient value is what makes the transition unique: the new gate for a gate change,
- * the delay bucket for a delay, "cancelled" for a cancellation. The same real transition
- * always yields the same key (so retries/concurrent workers dedupe), while a *different*
- * subsequent change (e.g. a second gate move) yields a new key and is allowed through.
+ * `salientValue` describes the change (e.g. `A10>A15`, the delay bucket, `cancelled`).
+ * `occurrenceToken` is the accepted-observation token — the snapshot's `sourceUpdatedAt` —
+ * which is strictly increasing across accepted snapshots. Including it means:
+ *   - `A10 → A15 → A10` produces three DISTINCT keys → all three notify (finding 2);
+ *   - re-processing or a delivery retry of the SAME occurrence reuses the SAME key → dedupe.
  */
 export function dedupeKey(
   flightId: string,
   type: AlertType,
   salientValue: string | number,
+  occurrenceToken: string,
 ): string {
-  return `${flightId}|${type}|${String(salientValue)}`;
+  return `${flightId}|${type}|${String(salientValue)}|${occurrenceToken}`;
 }
 
 /**

@@ -17,9 +17,11 @@ interface Step {
 
 export interface MockScenario {
   flightNumber: string;
-  date: string; // YYYY-MM-DD
+  date: string; // local departure date at the origin airport, YYYY-MM-DD
   fromIata: string;
   toIata: string;
+  fromTz: string; // IANA tz of the origin airport
+  toTz: string; // IANA tz of the destination airport
   airlineIata: string;
   baseUtc: string; // ISO-8601 UTC anchor for scheduled departure & timestamps
   steps: Step[];
@@ -58,6 +60,8 @@ export function expandScenario(s: MockScenario): NormalizedFlight[] {
       estimatedUtc: estimated,
       actualUtc: null,
       delayMinutes: delay,
+      scheduledLocalDate: s.date,
+      timezone: s.fromTz,
     };
     const arrival: Endpoint = {
       airportIata: s.toIata,
@@ -67,6 +71,8 @@ export function expandScenario(s: MockScenario): NormalizedFlight[] {
       estimatedUtc: null,
       actualUtc: null,
       delayMinutes: null,
+      scheduledLocalDate: s.date,
+      timezone: s.toTz,
     };
 
     return {
@@ -96,6 +102,8 @@ export const DEFAULT_SCENARIOS: MockScenario[] = [
     date: '2026-08-28',
     fromIata: 'SFO',
     toIata: 'LHR',
+    fromTz: 'America/Los_Angeles',
+    toTz: 'Europe/London',
     airlineIata: 'BA',
     baseUtc: '2026-08-28T18:00:00.000Z',
     steps: [

@@ -10,9 +10,11 @@ export interface AlertEvent {
   flightId: string;
   type: AlertType;
   /**
-   * Stable idempotency key for one logical transition. The persistence layer enforces
-   * UNIQUE(flight_id, subscription_id, dedupe_key); the poller inserts before sending
-   * and only pushes if the insert wins → at-most-once per transition.
+   * Idempotency key for ONE occurrence of a transition. It includes the accepted-
+   * observation token (the snapshot's `sourceUpdatedAt`), so distinct occurrences of the
+   * same salient value — e.g. gate `A10 → A15 → A10` — get distinct keys and each
+   * notifies, while a re-processing/retry of the same occurrence reuses the key and
+   * dedupes (finding 2). The outbox enforces UNIQUE(flight_id, subscription_id, dedupe_key).
    */
   dedupeKey: string;
   /** Human-facing summary, e.g. "Gate changed to B12". */
@@ -32,6 +34,12 @@ export interface FlightAlertState {
    * that do not advance this are ignored (out-of-order / stale protection).
    */
   lastAppliedSourceUpdatedAt: string | null;
+  /**
+   * Content hash of the last accepted snapshot's salient fields. Tie-breaker for the case
+   * where a new snapshot carries the SAME `sourceUpdatedAt` as the watermark: identical
+   * content is rejected as a duplicate, changed content is still applied (finding 7).
+   */
+  lastAppliedContentHash: string | null;
   /** Last departure delay (minutes) we notified on, for delay-step debouncing. */
   lastNotifiedDelayMinutes: number | null;
   /** Last departure gate we notified on. */
@@ -45,6 +53,7 @@ export interface FlightAlertState {
 export function initialAlertState(): FlightAlertState {
   return {
     lastAppliedSourceUpdatedAt: null,
+    lastAppliedContentHash: null,
     lastNotifiedDelayMinutes: null,
     lastNotifiedGate: null,
     lastNotifiedTerminal: null,

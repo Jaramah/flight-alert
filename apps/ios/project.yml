@@ -1,0 +1,38 @@
+# XcodeGen spec — generates FlightAlert.xcodeproj.
+#   cd apps/ios && xcodegen generate && xcodebuild -scheme FlightAlert \
+#     -destination 'generic/platform=iOS Simulator' build
+name: FlightAlert
+options:
+  bundleIdPrefix: com.jarasoh
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+targets:
+  FlightAlert:
+    type: application
+    platform: iOS
+    sources:
+      - path: FlightAlert
+    info:
+      path: FlightAlert/Generated/Info.plist
+      properties:
+        CFBundleDisplayName: Flight Alert
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - remote-notification
+    entitlements:
+      path: FlightAlert/App/FlightAlert.entitlements
+      properties:
+        # Dev/simulator builds use "development"; TestFlight/App Store provisioning
+        # supplies "production" at signing time (TestFlight = production APNs).
+        aps-environment: development
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jarasoh.flightalert
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO

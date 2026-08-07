@@ -56,7 +56,8 @@ export class MockProvider implements FlightDataProvider {
         query.to !== undefined &&
         first.departure.airportIata.toUpperCase() === query.from.toUpperCase() &&
         first.arrival.airportIata.toUpperCase() === query.to.toUpperCase();
-      const matchesDate = first.departure.scheduledUtc.startsWith(query.date);
+      // Match the traveller's LOCAL departure date, not the UTC calendar day (finding 9).
+      const matchesDate = first.departure.scheduledLocalDate === query.date;
       if ((matchesNumber || matchesRoute) && matchesDate) {
         results.push(first);
       }

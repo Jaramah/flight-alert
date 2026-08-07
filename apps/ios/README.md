@@ -31,7 +31,20 @@ FlightAlert/
 
 ## Building
 
-The Swift sources here are the scaffold. The Xcode project (`FlightAlert.xcodeproj`) and
-signing are created on a Mac with Xcode in Phase 1 — it is intentionally not committed as a
-hand-authored file to avoid a broken project. Live Activities are out of this MVP slice
-(targeted 11 Sep).
+The Xcode project is generated from [`project.yml`](project.yml) with
+[XcodeGen](https://github.com/yonaskolb/XcodeGen) (so the `.xcodeproj` and generated
+`Info.plist` are not committed — regenerate them):
+
+```bash
+cd apps/ios
+xcodegen generate
+xcodebuild -project FlightAlert.xcodeproj -scheme FlightAlert \
+  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+The app has a Push Notifications entitlement (`aps-environment`), a `remote-notification`
+background mode, and an `AppDelegate` bridge that requests authorization, calls
+`registerForRemoteNotifications()`, and uploads the APNs token to `POST /v1/devices`. Signing
++ a physical-device push test happen in Phase 1 with the real APNs key. Live Activities are
+out of this MVP slice (targeted 11 Sep).

@@ -3,26 +3,35 @@
 
 CREATE TABLE IF NOT EXISTS devices (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  -- Bearer credential: only the SHA-256 hash is stored; the raw token is shown to the
+  -- client once at registration/rotation. The APNs token is NOT an auth credential.
+  auth_token_hash TEXT NOT NULL,
   apns_token      TEXT NOT NULL,
+  environment     TEXT NOT NULL DEFAULT 'sandbox',   -- sandbox | production (APNs routing)
   token_updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  app_env         TEXT NOT NULL DEFAULT 'sandbox',  -- sandbox | production
+  revoked_at      TIMESTAMPTZ,                        -- non-null => credential revoked
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   last_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT devices_apns_token_uniq UNIQUE (apns_token)
+  CONSTRAINT devices_env_chk CHECK (environment IN ('sandbox', 'production')),
+  CONSTRAINT devices_auth_hash_uniq UNIQUE (auth_token_hash),
+  -- APNs tokens are unique per environment (the same token string can differ across envs).
+  CONSTRAINT devices_apns_env_uniq UNIQUE (apns_token, environment)
 );
 
--- One row per real-world flight instance (flight number + date + departure airport).
+-- One row per real-world flight instance (flight number + local date + departure airport).
 CREATE TABLE IF NOT EXISTS flights (
   id                            TEXT PRIMARY KEY,        -- flightInstanceId()
   flight_iata                   TEXT NOT NULL,
-  flight_date                   DATE NOT NULL,
+  flight_local_date             DATE NOT NULL,           -- local departure date (not UTC)
   dep_airport                   TEXT NOT NULL,
+  dep_timezone                  TEXT NOT NULL,
   provider                      TEXT NOT NULL,
   provider_ref                  TEXT,
   next_poll_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
   terminal_at                   TIMESTAMPTZ,             -- set when flight reaches terminal state
-  -- Alerting watermark & last-notified values (see domain/alerts/types.ts).
+  -- Alerting watermark + tie-breaker + last-notified values (domain/alerts/types.ts).
   last_applied_source_updated_at TIMESTAMPTZ,
+  last_applied_content_hash     TEXT,
   last_notified_delay_minutes   INTEGER,
   last_notified_gate            TEXT,
   last_notified_terminal        TEXT,
@@ -57,17 +66,31 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 
 CREATE INDEX IF NOT EXISTS subscriptions_flight_idx ON subscriptions (flight_id) WHERE active;
 
--- Delivered-alert ledger. The UNIQUE index IS the dedupe gate: insert before sending,
--- push only if the insert wins → at-most-once per logical transition.
+-- Alert OUTBOX. The UNIQUE(dedupe_key) enforces one row per logical transition occurrence;
+-- delivery is a separate, RETRIED lifecycle so a crash/timeout/transient APNs error never
+-- loses an alert (finding 1). `dedupe_key` embeds the accepted-observation token, so a
+-- recurring change (gate A10 -> A15 -> A10) yields distinct keys and each notifies (finding 2).
 CREATE TABLE IF NOT EXISTS alerts (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   flight_id       TEXT NOT NULL REFERENCES flights (id) ON DELETE CASCADE,
   subscription_id UUID NOT NULL REFERENCES subscriptions (id) ON DELETE CASCADE,
-  type            TEXT NOT NULL,   -- DELAY | CANCELLATION | GATE_CHANGE | TERMINAL_CHANGE
+  type            TEXT NOT NULL,
   dedupe_key      TEXT NOT NULL,
   payload         JSONB NOT NULL,
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  status          TEXT NOT NULL DEFAULT 'pending',   -- pending | delivering | delivered | failed
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  max_attempts    INTEGER NOT NULL DEFAULT 6,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_error      TEXT,
   delivered_at    TIMESTAMPTZ,
-  apns_status     TEXT,
-  CONSTRAINT alerts_dedupe_uniq UNIQUE (flight_id, subscription_id, dedupe_key)
+  apns_status     INTEGER,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT alerts_type_chk CHECK (type IN ('DELAY','CANCELLATION','GATE_CHANGE','TERMINAL_CHANGE')),
+  CONSTRAINT alerts_status_chk CHECK (status IN ('pending','delivering','delivered','failed')),
+  CONSTRAINT alerts_dedupe_uniq UNIQUE (subscription_id, dedupe_key)
 );
+
+-- Delivery worker claim index: due = pending and next_attempt_at <= now.
+CREATE INDEX IF NOT EXISTS alerts_due_idx
+  ON alerts (next_attempt_at)
+  WHERE status = 'pending';

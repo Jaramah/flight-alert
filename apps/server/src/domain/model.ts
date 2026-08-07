@@ -21,7 +21,7 @@ export const TERMINAL_STATUSES: ReadonlySet<FlightStatus> = new Set<FlightStatus
   'diverted',
 ]);
 
-/** One end of a flight (departure or arrival). All times are ISO-8601 UTC strings. */
+/** One end of a flight (departure or arrival). Instant fields are ISO-8601 UTC strings. */
 export interface Endpoint {
   airportIata: string;
   terminal: string | null;
@@ -31,6 +31,14 @@ export interface Endpoint {
   actualUtc: string | null;
   /** Positive = late. Null when unknown. */
   delayMinutes: number | null;
+  /**
+   * Local service date at this airport (YYYY-MM-DD, in `timezone`). This is the date a
+   * traveller means — do NOT derive it from `scheduledUtc`, which can fall on a different
+   * calendar day near timezone boundaries (finding 9). Providers supply it directly.
+   */
+  scheduledLocalDate: string;
+  /** IANA timezone of this airport, e.g. "America/Los_Angeles". */
+  timezone: string;
 }
 
 /**
@@ -89,4 +97,24 @@ export function flightInstanceId(
   departureDate: string,
 ): string {
   return `${flightIata}:${departureAirportIata}:${departureDate}`.toUpperCase();
+}
+
+/**
+ * Parse an ISO-8601 instant to epoch milliseconds, or throw. Comparing parsed instants
+ * (not raw strings) makes ordering robust to equivalent representations that differ
+ * textually — trailing offsets, fractional seconds, `Z` vs `+00:00` (finding 8).
+ */
+export function parseInstantMs(iso: string): number {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) throw new Error(`Invalid ISO-8601 instant: "${iso}"`);
+  return ms;
+}
+
+/** True iff `date` is a real calendar date in strict YYYY-MM-DD form (finding: date validation). */
+export function isValidLocalDate(date: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const [y, m, d] = date.split('-').map((n) => Number.parseInt(n, 10)) as [number, number, number];
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }

@@ -1,17 +1,14 @@
 import type { FlightDataProvider } from '../adapters/provider/FlightDataProvider.ts';
 import { applySnapshot } from '../domain/alerts/engine.ts';
+import { classifyPushOutcome, type InMemoryOutbox } from '../domain/alerts/outbox.ts';
 import { initialAlertState, type FlightAlertState } from '../domain/alerts/types.ts';
 import type { AlertEvent } from '../domain/alerts/types.ts';
 import type { FlightRef } from '../domain/model.ts';
-import type { PushSender } from '../push/apns.ts';
+import type { PushSender, PushTarget } from '../push/apns.ts';
 
 /**
- * The unit of work the scheduler runs per due flight. Extracted as a pure-ish function so
- * it can be tested end-to-end with the mock provider and a fake push sender, before the
- * DB-backed scheduler exists.
- *
- * Fan-out (one alert → many subscribed devices) and dedupe persistence are the caller's
- * responsibility; here we compute the transitions and the advanced alert state.
+ * Poll a flight once and compute alert transitions. Pure w.r.t. persistence: fan-out and
+ * delivery are handled separately (below), so this is testable with the mock provider.
  */
 export async function pollFlightOnce(
   provider: FlightDataProvider,
@@ -20,21 +17,88 @@ export async function pollFlightOnce(
 ): Promise<{ state: FlightAlertState; alerts: AlertEvent[]; accepted: boolean } | null> {
   const snapshot = await provider.fetch(ref);
   if (snapshot === null) return null;
-
   const result = applySnapshot(state, snapshot);
   return { state: result.state, alerts: result.alerts, accepted: result.accepted };
 }
 
+/** A device subscribed to a flight — the fan-out target set. */
+export interface SubscriberRef {
+  subscriptionId: string;
+  deviceId: string;
+}
+
 /**
- * Deliver one alert to a device's APNs token. On a 410 the caller should prune the token.
+ * Enqueue each computed alert to every subscriber's outbox. Enqueue is idempotent per
+ * dedupe key, so re-deriving the same occurrence never double-enqueues.
  */
-export async function deliverAlert(
+export function fanOutAlerts(
+  outbox: InMemoryOutbox,
+  alerts: AlertEvent[],
+  subscribers: SubscriberRef[],
+  now: number,
+): void {
+  for (const alert of alerts) {
+    for (const sub of subscribers) {
+      outbox.enqueue({
+        alert: { ...alert, dedupeKey: `${alert.dedupeKey}|${sub.subscriptionId}` },
+        subscriptionId: sub.subscriptionId,
+        deviceId: sub.deviceId,
+        now,
+      });
+    }
+  }
+}
+
+export interface DeliverySummary {
+  delivered: number;
+  retried: number;
+  failed: number;
+  /** Device ids whose token APNs reported as gone (410) — caller should prune/revoke. */
+  prune: string[];
+}
+
+/**
+ * Drain the outbox once: claim due records, attempt delivery, classify the result, and
+ * record the lifecycle transition. Retries are driven by re-running this on a schedule —
+ * a failed-but-retryable record returns to `pending` with a backoff, so nothing is lost on
+ * a crash, timeout, or transient APNs error (finding 1).
+ */
+export async function processOutboxOnce(
+  outbox: InMemoryOutbox,
   sender: PushSender,
-  deviceToken: string,
-  alert: AlertEvent,
-): Promise<{ delivered: boolean; prune: boolean }> {
-  const res = await sender.send(deviceToken, alert);
-  return { delivered: res.ok, prune: res.status === 410 };
+  resolveTarget: (deviceId: string) => PushTarget | null,
+  now: number,
+): Promise<DeliverySummary> {
+  const summary: DeliverySummary = { delivered: 0, retried: 0, failed: 0, prune: [] };
+
+  for (const record of outbox.claimDue(now)) {
+    const target = resolveTarget(record.deviceId);
+    if (target === null) {
+      outbox.recordResult(record.id, 'terminal', now, 'no target/device');
+      summary.failed += 1;
+      continue;
+    }
+
+    let status = 0;
+    let reason: string | undefined;
+    try {
+      const res = await sender.send(target, record.alert);
+      status = res.status;
+      reason = res.reason;
+    } catch (err) {
+      status = 0; // network/exception → retryable
+      reason = err instanceof Error ? err.message : String(err);
+    }
+
+    const outcome = classifyPushOutcome(status);
+    outbox.recordResult(record.id, outcome, now, reason);
+    if (outcome === 'delivered') summary.delivered += 1;
+    else if (outcome === 'retryable') summary.retried += 1;
+    else summary.failed += 1;
+    if (outcome === 'prune') summary.prune.push(record.deviceId);
+  }
+
+  return summary;
 }
 
 export { initialAlertState };
