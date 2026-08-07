@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
+import { connect as http2Connect, constants as H2 } from 'node:http2';
 import { createPrivateKey, sign as cryptoSign, type KeyObject } from 'node:crypto';
 import type { AppConfig } from '../config/config.ts';
 import type { AlertEvent } from '../domain/alerts/types.ts';
+import { ApnsJwtProvider } from './apnsJwt.ts';
 
 export type ApnsEnvironment = 'sandbox' | 'production';
 
@@ -44,21 +46,110 @@ export class NoopPushSender implements PushSender {
   }
 }
 
+export interface ApnsSenderOptions {
+  /** Inject a pre-loaded key (tests) instead of reading APNS_KEY_PATH. */
+  keyOverride?: KeyObject;
+  /** Override the APNs base URL (tests point this at a local mock server). */
+  hostOverride?: string;
+  /** Clock injection for deterministic JWT `iat` in tests. */
+  nowSec?: () => number;
+  /** Per-request timeout (ms). */
+  timeoutMs?: number;
+}
+
+/** Show only the last 4 chars of a device token; never log the whole token or any key. */
+function redactToken(token: string): string {
+  return token.length <= 4 ? '****' : `…${token.slice(-4)}`;
+}
+
 /**
- * Real APNs sender (skeleton — implemented in Phase 1). Uses token-based auth: a short-lived
- * ES256 JWT signed with the Apple `.p8` key, POSTed over HTTP/2 to the per-target host.
+ * Real APNs sender: token-based auth (ES256 JWT signed with the `.p8` P-256 key) over HTTP/2.
+ *
+ * Security: the JWT, the private key, and the full device token are NEVER logged; error
+ * strings carry only the APNs status/reason and a redacted token suffix. The environment
+ * travels with each target, selecting the sandbox vs production host.
  */
 export class ApnsPushSender implements PushSender {
   private readonly config: AppConfig;
+  private readonly opts: ApnsSenderOptions;
+  private readonly nowSec: () => number;
+  private key: KeyObject | null;
+  private jwt: ApnsJwtProvider | null = null;
 
-  constructor(config: AppConfig) {
+  constructor(config: AppConfig, opts: ApnsSenderOptions = {}) {
     this.config = config;
+    this.opts = opts;
+    this.key = opts.keyOverride ?? null;
+    this.nowSec = opts.nowSec ?? (() => Math.floor(Date.now() / 1000));
   }
 
-  async send(target: PushTarget, _alert: AlertEvent): Promise<PushResult> {
-    const host = APNS_HOSTS[target.environment];
-    // TODO(Phase 1): sign ES256 JWT from the .p8, POST `${host}/3/device/${target.token}`.
-    throw new Error(`ApnsPushSender.send not yet implemented (Phase 1). Would POST to ${host}.`);
+  private jwtProvider(): ApnsJwtProvider {
+    if (this.jwt === null) {
+      if (this.key === null) {
+        if (this.config.apns.keyPath === null) throw new Error('APNS_KEY_PATH is not set');
+        this.key = loadAndVerifyApnsKey(this.config.apns.keyPath);
+      }
+      if (this.config.apns.keyId === null || this.config.apns.teamId === null) {
+        throw new Error('APNS_KEY_ID and APNS_TEAM_ID are required');
+      }
+      this.jwt = new ApnsJwtProvider(this.key, this.config.apns.keyId, this.config.apns.teamId);
+    }
+    return this.jwt;
+  }
+
+  async send(target: PushTarget, alert: AlertEvent): Promise<PushResult> {
+    const base = this.opts.hostOverride ?? APNS_HOSTS[target.environment];
+    const token = this.jwtProvider().token(this.nowSec());
+    const body = JSON.stringify({
+      aps: { alert: { title: alert.title, body: alert.body }, sound: 'default' },
+      flightId: alert.flightId,
+      type: alert.type,
+    });
+
+    return new Promise<PushResult>((resolve) => {
+      const client = http2Connect(base);
+      let settled = false;
+      const done = (r: PushResult): void => {
+        if (settled) return;
+        settled = true;
+        client.close();
+        resolve(r);
+      };
+      client.on('error', (err) => done({ ok: false, status: 0, reason: `connect: ${err.message}` }));
+
+      const req = client.request({
+        [H2.HTTP2_HEADER_METHOD]: 'POST',
+        [H2.HTTP2_HEADER_PATH]: `/3/device/${target.token}`,
+        'apns-topic': this.config.apns.bundleId,
+        'apns-push-type': 'alert',
+        'apns-priority': '10',
+        'apns-expiration': String(this.nowSec() + 3600),
+        authorization: `bearer ${token}`,
+        'content-type': 'application/json',
+      });
+      req.setTimeout(this.opts.timeoutMs ?? 10_000, () => {
+        req.close();
+        done({ ok: false, status: 0, reason: 'request timeout' });
+      });
+
+      let status = 0;
+      let data = '';
+      req.on('response', (headers) => {
+        status = Number(headers[H2.HTTP2_HEADER_STATUS] ?? 0);
+      });
+      req.on('data', (chunk) => { data += chunk; });
+      req.on('end', () => {
+        let reason: string | undefined;
+        if (status !== 200 && data.length > 0) {
+          try { reason = (JSON.parse(data) as { reason?: string }).reason; } catch { /* non-JSON */ }
+        }
+        // Redacted context only — no token/key/JWT.
+        const ctx = `apns ${status} ${reason ?? ''} device=${redactToken(target.token)}`.trim();
+        done({ ok: status === 200, status, reason: status === 200 ? undefined : ctx });
+      });
+      req.on('error', (err) => done({ ok: false, status: 0, reason: `request: ${err.message}` }));
+      req.end(body);
+    });
   }
 }
 

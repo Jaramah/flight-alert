@@ -33,6 +33,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
+        #if DEBUG
+        // DEBUG-ONLY: print the token so a tester can capture it for the one-device sandbox
+        // push proof (the backend isn't reachable on-device yet). Never compiled into
+        // Release builds — production must not log device tokens.
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        print("APNs device token (DEBUG, sandbox): \(hex)")
+        #endif
         Task {
             do {
                 try await pushManager.register(token: deviceToken)

@@ -60,6 +60,22 @@ export function loadConfig(): AppConfig {
     );
   }
 
+  // When configured, validate the Apple identifier formats (10-char alphanumeric) so a
+  // malformed Key/Team ID fails at startup rather than at first push. Error is redacted —
+  // it reports which field is malformed and its length, never the value.
+  if (configured) {
+    const idPattern = /^[A-Za-z0-9]{10}$/;
+    if (keyId !== null && !idPattern.test(keyId)) {
+      throw new Error(`APNS_KEY_ID must be 10 alphanumeric chars (got length ${keyId.length}).`);
+    }
+    if (teamId !== null && !idPattern.test(teamId)) {
+      throw new Error(`APNS_TEAM_ID must be 10 alphanumeric chars (got length ${teamId.length}).`);
+    }
+    if (bundleId.trim() === '') {
+      throw new Error('APNS_BUNDLE_ID must be a non-empty bundle identifier.');
+    }
+  }
+
   return {
     port: int('PORT', 8080),
     logLevel: str('LOG_LEVEL', 'info'),
