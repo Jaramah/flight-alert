@@ -6,7 +6,13 @@ import { ServerRuntime } from './runtime.ts';
 async function main(): Promise<void> {
   const config = loadConfig();
   const runtime = await ServerRuntime.create(config);
-  await runtime.start();
+  try {
+    await runtime.start(); // resource-transactional; self-cleans on failure
+  } catch (err) {
+    // Belt-and-suspenders: ensure nothing survives a partial start (idempotent).
+    await runtime.stop().catch(() => undefined);
+    throw err;
+  }
   runtime.app.log.info(
     `flight-alert server listening on :${config.port} (provider=${config.provider}, ` +
       `deliveryWorker=${runtime.worker !== null ? 'on' : 'off'})`,

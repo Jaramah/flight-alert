@@ -8,6 +8,12 @@ import { PgRepository } from './db/repository.ts';
 import { DeliveryWorker, type DeliveryWorkerOptions } from './polling/deliveryWorker.ts';
 import { ApnsPushSender, loadAndVerifyApnsKey, type PushSender } from './push/apns.ts';
 
+/** The lifecycle surface the runtime needs from a worker (lets tests inject a faulty stub). */
+export interface WorkerHandle {
+  start(): void;
+  stop(): Promise<void>;
+}
+
 export interface RuntimeDeps {
   /** Inject a pool (tests own its lifecycle). Otherwise the runtime creates and closes one. */
   pool?: pg.Pool;
@@ -15,6 +21,8 @@ export interface RuntimeDeps {
   sender?: PushSender;
   /** Worker tuning (tests use short intervals / fixed clocks). */
   workerOptions?: DeliveryWorkerOptions;
+  /** Replace the worker entirely (tests inject one whose start() throws). */
+  workerOverride?: WorkerHandle;
 }
 
 /**
@@ -28,16 +36,17 @@ export class ServerRuntime {
   readonly pool: pg.Pool;
   readonly repo: PgRepository;
   readonly app: FastifyInstance;
-  readonly worker: DeliveryWorker | null;
+  readonly worker: WorkerHandle | null;
   private readonly ownsPool: boolean;
   private listening = false;
+  private stopped = false;
 
   private constructor(
     config: AppConfig,
     pool: pg.Pool,
     repo: PgRepository,
     app: FastifyInstance,
-    worker: DeliveryWorker | null,
+    worker: WorkerHandle | null,
     ownsPool: boolean,
   ) {
     this.config = config;
@@ -56,8 +65,10 @@ export class ServerRuntime {
       const provider = createProvider(config);
       const app = await buildApp({ provider, repository: repo, logLevel: config.logLevel });
 
-      let worker: DeliveryWorker | null = null;
-      if (deps.sender !== undefined) {
+      let worker: WorkerHandle | null = null;
+      if (deps.workerOverride !== undefined) {
+        worker = deps.workerOverride;
+      } else if (deps.sender !== undefined) {
         // Test injection: run the worker against the provided (mock) sender.
         worker = new DeliveryWorker(repo, deps.sender, deps.workerOptions);
       } else if (config.apns.configured) {
@@ -74,17 +85,32 @@ export class ServerRuntime {
     }
   }
 
-  /** Start the delivery worker and (optionally) the HTTP listener. */
+  /**
+   * Resource-transactional startup: bind the listener FIRST, then start the worker. If either
+   * step fails, run the idempotent `stop()` cleanup so no listener, worker timer, or owned pool
+   * survives a partial start — then re-throw.
+   */
   async start(opts: { listen?: boolean } = {}): Promise<void> {
-    this.worker?.start();
-    if (opts.listen !== false) {
-      await this.app.listen({ port: this.config.port, host: '0.0.0.0' });
-      this.listening = true;
+    try {
+      if (opts.listen !== false) {
+        await this.app.listen({ port: this.config.port, host: '0.0.0.0' });
+        this.listening = true;
+      }
+      this.worker?.start(); // sync; may throw in tests → cleaned up below
+    } catch (err) {
+      await this.stop().catch(() => undefined);
+      throw err;
     }
   }
 
-  /** Graceful shutdown: drain the worker, close the app, end the pool. No orphans. */
+  /**
+   * Graceful shutdown: drain the worker, close the app, end the owned pool. Idempotent — safe
+   * to call after a partial start and to call more than once (pg `pool.end()` throws if called
+   * twice, so it is guarded by `stopped`).
+   */
   async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
     if (this.worker !== null) await this.worker.stop();
     if (this.listening) {
       await this.app.close();

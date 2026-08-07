@@ -1,6 +1,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createServer as netCreateServer, type Server as NetServer } from 'node:net';
 import type pg from 'pg';
 import { ServerRuntime } from '../src/runtime.ts';
 import { PgRepository } from '../src/db/repository.ts';
@@ -73,6 +74,71 @@ test('no delivery worker starts when APNs is not configured (dev/no-op)', async 
   assert.equal(runtime.worker, null, 'no worker in no-op/misconfigured mode');
   await runtime.start({ listen: false });
   await runtime.stop();
+});
+
+test('listener startup failure (port occupied) rolls back the worker and the owned pool', async () => {
+  // Occupy the SAME wildcard address the runtime binds (0.0.0.0), so app.listen() reliably
+  // fails with EADDRINUSE.
+  const blocker: NetServer = netCreateServer();
+  await new Promise<void>((res) => blocker.listen(0, '0.0.0.0', res));
+  const port = (blocker.address() as { port: number }).port;
+
+  const config = baseConfig();
+  config.port = port;
+  // Configured active worker (via injected sender) + OWNED pool (no pool injected).
+  const runtime = await ServerRuntime.create(config, {
+    sender: mockSender('http://127.0.0.1:1'),
+    workerOptions: { intervalMs: 20 },
+  });
+  try {
+    assert.notEqual(runtime.worker, null);
+
+    await assert.rejects(() => runtime.start(), /EADDRINUSE|listen/i);
+
+    // The owned pool was ended — a query on it now rejects.
+    await assert.rejects(() => runtime.pool.query('SELECT 1'), /pool/i);
+    // No HTTP listener survived from the runtime.
+    assert.equal(runtime.app.server.listening, false);
+    // No worker work continues: enqueue and confirm it stays pending.
+    await seedOneAlert();
+    await delay(80);
+    assert.equal((await repo.alertStatusCounts(flight().id))['pending'], 1);
+
+    // stop() after a failed start, and again, are both safe (no throw).
+    await runtime.stop();
+    await runtime.stop();
+  } finally {
+    await runtime.stop().catch(() => undefined); // guarantee no leak even if an assertion fails
+    await new Promise<void>((res) => blocker.close(() => res()));
+  }
+});
+
+test('worker start failure after a successful listen rolls back the listener and pool', async () => {
+  const config = baseConfig();
+  config.port = 0; // OS-assigned free port so listen() succeeds
+  const runtime = await ServerRuntime.create(config, {
+    // Worker whose start() throws → listen succeeds first, then rollback.
+    workerOverride: { start: () => { throw new Error('worker boom'); }, stop: async () => undefined },
+  });
+
+  await assert.rejects(() => runtime.start(), /worker boom/);
+  // Listener rolled back and owned pool ended.
+  assert.equal(runtime.app.server.listening, false);
+  await assert.rejects(() => runtime.pool.query('SELECT 1'), /pool/i);
+  await runtime.stop(); // double-stop safe
+});
+
+test('double stop after a normal start is safe', async () => {
+  const runtime = await ServerRuntime.create(baseConfig(), {
+    pool, // injected → not owned; stop() must not end it
+    sender: mockSender('http://127.0.0.1:1'),
+    workerOptions: { intervalMs: 20 },
+  });
+  await runtime.start({ listen: false });
+  await runtime.stop();
+  await runtime.stop();
+  // The injected pool is still usable (runtime did not own it).
+  assert.equal((await pool.query('SELECT 1 AS x')).rows[0].x, 1);
 });
 
 test('startup fails fast on an unusable key and leaves no orphan pool/connection', async () => {
