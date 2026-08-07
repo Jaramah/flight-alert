@@ -21,12 +21,19 @@ async function main(): Promise<void> {
     return;
   }
   const deviceToken = process.argv[2];
-  const environment = (process.argv[3] ?? 'sandbox') as 'sandbox' | 'production';
+  const environmentArg = process.argv[3] ?? 'sandbox';
   if (deviceToken === undefined || deviceToken.trim() === '') {
     console.error('Usage: send-test-push.ts <deviceToken> [sandbox|production]');
     process.exitCode = 2;
     return;
   }
+  // Strictly validate the environment BEFORE any key/config access.
+  if (environmentArg !== 'sandbox' && environmentArg !== 'production') {
+    console.error(`Invalid environment "${environmentArg}"; must be "sandbox" or "production".`);
+    process.exitCode = 2;
+    return;
+  }
+  const environment: 'sandbox' | 'production' = environmentArg;
 
   const config = loadConfig();
   if (!config.apns.configured) {

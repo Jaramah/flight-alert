@@ -1,27 +1,32 @@
-import { createProvider } from './adapters/provider/index.ts';
-import { buildApp } from './api/server.ts';
 import { loadConfig } from './config/config.ts';
-import { createPool } from './db/index.ts';
-import { PgRepository } from './db/repository.ts';
-import { loadAndVerifyApnsKey } from './push/apns.ts';
+import { ServerRuntime } from './runtime.ts';
 
-/** Process entrypoint: load config, verify APNs key usability, wire deps, start the server. */
+/** Process entrypoint: build the runtime (validates APNs key, wires the delivery worker),
+ * start it, and shut it down gracefully on signals. */
 async function main(): Promise<void> {
   const config = loadConfig();
+  const runtime = await ServerRuntime.create(config);
+  await runtime.start();
+  runtime.app.log.info(
+    `flight-alert server listening on :${config.port} (provider=${config.provider}, ` +
+      `deliveryWorker=${runtime.worker !== null ? 'on' : 'off'})`,
+  );
 
-  // If APNs is configured, prove the key is usable now — not at first push.
-  if (config.apns.configured && config.apns.keyPath !== null) {
-    loadAndVerifyApnsKey(config.apns.keyPath);
-    console.log('APNs signing key verified.');
-  }
-
-  const provider = createProvider(config);
-  const pool = createPool(config);
-  const repository = new PgRepository(pool);
-  const app = await buildApp({ provider, repository, logLevel: config.logLevel });
-
-  await app.listen({ port: config.port, host: '0.0.0.0' });
-  app.log.info(`flight-alert server listening on :${config.port} (provider=${provider.name})`);
+  let shuttingDown = false;
+  const shutdown = (signal: string): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    runtime.app.log.info(`received ${signal}, shutting down…`);
+    runtime
+      .stop()
+      .then(() => process.exit(0))
+      .catch((err) => {
+        console.error('error during shutdown:', err);
+        process.exit(1);
+      });
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 main().catch((err) => {

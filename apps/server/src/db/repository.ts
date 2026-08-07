@@ -37,6 +37,11 @@ export interface ClaimedAlertRow {
   /** Owner of the claim — pass both back to recordResult to fence the write. */
   workerId: string;
   claimToken: string;
+  /** Delivery target resolved from the subscription's device (for the worker's send). */
+  apnsToken: string;
+  environment: 'sandbox' | 'production';
+  /** True if the device credential is revoked — the worker should not send. */
+  deviceRevoked: boolean;
 }
 
 /**
@@ -404,11 +409,11 @@ export class PgRepository {
          claimed_at = $2::timestamptz,
          lease_expires_at = $2::timestamptz + make_interval(secs => $3::float8 / 1000.0),
          attempts = attempts + 1
-       FROM due
-       WHERE a.id = due.id
+       FROM due, subscriptions s, devices dev
+       WHERE a.id = due.id AND s.id = a.subscription_id AND dev.id = s.device_id
        RETURNING a.id, a.flight_id, a.subscription_id, a.type, a.dedupe_key, a.payload,
          a.attempts, a.max_attempts, a.worker_id, a.claim_token,
-         (SELECT device_id FROM subscriptions s WHERE s.id = a.subscription_id) AS device_id`,
+         dev.id AS device_id, dev.apns_token, dev.environment, (dev.revoked_at IS NOT NULL) AS device_revoked`,
       [workerId, now, leaseMs, limit],
     );
     return rows.map((r) => ({
@@ -419,6 +424,9 @@ export class PgRepository {
       payload: r.payload,
       attempts: r.attempts,
       maxAttempts: r.max_attempts,
+      apnsToken: r.apns_token,
+      environment: r.environment,
+      deviceRevoked: r.device_revoked,
       workerId: r.worker_id,
       claimToken: r.claim_token,
     }));
@@ -487,6 +495,56 @@ export class PgRepository {
       [id, fence.workerId, fence.claimToken, now, opts.apnsStatus ?? null, opts.error ?? 'retryable'],
     );
     return (rowCount ?? 0) > 0;
+  }
+
+  /**
+   * Handle an APNs 410 (Unregistered) atomically: fence-fail the alert AND, in the SAME
+   * transaction, deactivate/revoke the device and its active subscriptions — but ONLY when
+   * the token we sent still matches the stored one. If the token has since rotated (via
+   * re-registration or recovery), the 410 refers to a stale token and the now-valid device is
+   * left intact. A stale worker (lost fence) writes nothing and prunes nothing.
+   * Returns { won, pruned }.
+   */
+  async recordPruneOutcome(
+    id: string,
+    fence: { workerId: string; claimToken: string },
+    opts: { deviceId: string; sentToken: string; now?: string },
+  ): Promise<{ won: boolean; pruned: boolean }> {
+    const now = opts.now ?? new Date().toISOString();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const failed = await client.query(
+        `UPDATE alerts SET status='failed', apns_status=410, last_error='Unregistered (410)',
+           worker_id=NULL, claim_token=NULL, claimed_at=NULL, lease_expires_at=NULL
+         WHERE id=$1 AND status='delivering' AND worker_id=$2 AND claim_token=$3`,
+        [id, fence.workerId, fence.claimToken],
+      );
+      if ((failed.rowCount ?? 0) === 0) {
+        await client.query('COMMIT');
+        return { won: false, pruned: false }; // stale worker — do not prune
+      }
+      // Revoke the device only if the token we sent is still the stored one.
+      const dev = await client.query(
+        `UPDATE devices SET revoked_at=$3::timestamptz
+         WHERE id=$1 AND apns_token=$2 AND revoked_at IS NULL`,
+        [opts.deviceId, opts.sentToken, now],
+      );
+      const pruned = (dev.rowCount ?? 0) > 0;
+      if (pruned) {
+        await client.query(
+          `UPDATE subscriptions SET active=FALSE WHERE device_id=$1 AND active`,
+          [opts.deviceId],
+        );
+      }
+      await client.query('COMMIT');
+      return { won: true, pruned };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   /** Test/ops helper: counts of outbox rows by status for a flight. */
