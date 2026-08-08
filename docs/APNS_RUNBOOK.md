@@ -73,6 +73,42 @@ Xcode console so it can be captured for the proof.
 
    It prints only `push result: ok=… status=… reason=…` (redacted). A banner on the device confirms the pipe.
 
+## 4a. TestFlight-first distribution (production APNs)
+
+TestFlight uses a **Release/distribution build** and **production** APNs — not sandbox. The
+project is prepared for this:
+
+- **`aps-environment`** is per-config: `development` (Debug) and **`production`** (Release/TestFlight),
+  via `FlightAlert.Debug.entitlements` / `FlightAlert.Release.entitlements`.
+- The Release build registers with `environment=production` (`#if DEBUG` is off), the server
+  persists that, and the delivery worker routes to `api.push.apple.com`. The **same** token-based
+  `.p8` key signs both sandbox and production JWTs.
+- **Export compliance:** `ITSAppUsesNonExemptEncryption=NO` is set (HTTPS-only) to avoid the
+  per-upload prompt.
+- **Backend URL:** the app reads `FlightAlertAPIBaseURL` from Info.plist — set it to the deployed
+  backend URL for the TestFlight build (default is a placeholder).
+- **App Attest:** the fail-closed verifier guards ONLY `/v1/devices/recover`. First-run
+  registration (`POST /v1/devices`) does **not** require attestation, so it does not block a
+  TestFlight tester's first launch. (Reinstall/lost-bearer recovery stays fail-closed until a
+  real App Attest verifier is wired — a tester who deletes+reinstalls with the same APNs token
+  gets a 409 and cannot self-recover a bearer yet.)
+
+### Owner-only Xcode / App Store Connect steps
+1. In **App Store Connect**, create the app record for `com.jarasoh.flightalert` (needs a
+   **1024×1024 app icon** and, for external testers, a **privacy policy URL** + privacy answers).
+2. In Xcode: sign in with the Apple Developer account, select the **Team** under Signing &
+   Capabilities (automatic signing), confirm **Push Notifications** capability.
+3. **Product → Archive** (Release), then **Distribute App → App Store Connect → Upload**.
+4. In App Store Connect → TestFlight, add the build to **internal testing** and install via the
+   TestFlight app on the iPhone.
+
+### Blockers to a real end-to-end TestFlight push (beyond signing)
+- **Deployed backend:** the app must reach a running backend (set `FlightAlertAPIBaseURL`). No
+  backend is deployed yet.
+- **A way to enqueue an alert:** the Search/Upcoming/Detail UI is still placeholder, so a first
+  push proof needs either the subscribe flow implemented or a manual server-side enqueue for the
+  registered device.
+
 ## 5. Security invariants
 - No `.p8`, `.env`, or token is committed (`.gitignore` covers `*.p8`, `.env`, `AuthKey_*`).
 - The sender never logs the JWT, key, or full device token; only status/reason + a redacted token suffix.

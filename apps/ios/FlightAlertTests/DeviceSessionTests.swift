@@ -36,4 +36,15 @@ final class DeviceSessionTests: XCTestCase {
         XCTAssertNotNil(s.readError)
         XCTAssertFalse(s.shouldAttemptRecovery, "a read failure must NOT trigger recovery")
     }
+
+    func testResolveBaseURLUsesConfiguredHTTPSValue() {
+        let u = DeviceSession.resolveBaseURL("https://api.example.com")
+        XCTAssertEqual(u.absoluteString, "https://api.example.com")
+    }
+
+    func testResolveBaseURLFallsBackForMissingOrInvalidValue() {
+        XCTAssertEqual(DeviceSession.resolveBaseURL(nil), DeviceSession.defaultBaseURL)
+        XCTAssertEqual(DeviceSession.resolveBaseURL(""), DeviceSession.defaultBaseURL)
+        XCTAssertEqual(DeviceSession.resolveBaseURL("ftp://nope"), DeviceSession.defaultBaseURL)
+    }
 }

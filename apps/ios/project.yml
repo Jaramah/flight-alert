@@ -25,17 +25,21 @@ targets:
         UILaunchScreen: {}
         UIBackgroundModes:
           - remote-notification
-    entitlements:
-      path: FlightAlert/App/FlightAlert.entitlements
-      properties:
-        # Dev/simulator builds use "development"; TestFlight/App Store provisioning
-        # supplies "production" at signing time (TestFlight = production APNs).
-        aps-environment: development
+        # HTTPS-only app → App Store export compliance is exempt; avoids the per-upload prompt.
+        ITSAppUsesNonExemptEncryption: false
+        # Backend base URL, overridable per build (owner sets the deployed URL for TestFlight).
+        FlightAlertAPIBaseURL: https://api.flightalert.example
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.jarasoh.flightalert
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
+      configs:
+        # aps-environment must match the signing: sandbox for dev, production for TestFlight.
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: FlightAlert/App/FlightAlert.Debug.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: FlightAlert/App/FlightAlert.Release.entitlements
   FlightAlertTests:
     type: bundle.unit-test
     platform: iOS

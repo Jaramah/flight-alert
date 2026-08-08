@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Distribution builds (TestFlight / App Store) use the PRODUCTION APNs environment.
+       TestFlight tokens are production tokens and must be sent via api.push.apple.com. -->
+  <key>aps-environment</key>
+  <string>production</string>
+</dict>
+</plist>

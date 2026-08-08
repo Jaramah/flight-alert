@@ -27,8 +27,22 @@ final class DeviceSession: ObservableObject {
     let baseURL: URL
     private let keychain: KeychainStore
 
-    init(baseURL: URL = URL(string: "https://api.flightalert.example")!, keychain: KeychainStore = KeychainStore()) {
+    /// Default backend base URL when the build hasn't configured one.
+    static let defaultBaseURL = URL(string: "https://api.flightalert.example")!
+
+    /// Resolve the backend base URL from the `FlightAlertAPIBaseURL` Info.plist value (set per
+    /// build — e.g. the deployed URL for TestFlight), falling back to the default. Only http(s)
+    /// URLs are accepted.
+    static func resolveBaseURL(_ configured: String?) -> URL {
+        if let s = configured, let u = URL(string: s), u.scheme == "https" || u.scheme == "http" {
+            return u
+        }
+        return defaultBaseURL
+    }
+
+    init(baseURL: URL? = nil, keychain: KeychainStore = KeychainStore()) {
         self.baseURL = baseURL
+            ?? Self.resolveBaseURL(Bundle.main.object(forInfoDictionaryKey: "FlightAlertAPIBaseURL") as? String)
         self.keychain = keychain
         do {
             if let token = try keychain.get(Self.tokenAccount) {
