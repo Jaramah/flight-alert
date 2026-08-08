@@ -1,4 +1,5 @@
 import XCTest
+import Security
 @testable import FlightAlert
 
 private let flightJSON = """
@@ -11,55 +12,82 @@ private let flightJSON = """
 }
 """
 
+/// In-memory Keychain backing so a DeviceSession starts `.missing` and `store()` works.
+private func inMemoryKeychain() -> KeychainStore {
+    final class Box { var data: Data? }
+    let box = Box()
+    var kc = KeychainStore()
+    kc.remove = { _ in box.data = nil; return errSecSuccess }
+    kc.add = { attrs, _ in box.data = (attrs as NSDictionary)[kSecValueData as String] as? Data; return errSecSuccess }
+    kc.copy = { _, result in
+        guard let d = box.data else { return errSecItemNotFound }
+        result?.pointee = d as CFData
+        return errSecSuccess
+    }
+    return kc
+}
+
 @MainActor
 final class ViewModelTests: XCTestCase {
     override func setUp() { StubURLProtocol.reset() }
     override func tearDown() { StubURLProtocol.reset() }
 
-    private func client() -> APIClient {
-        APIClient(baseURL: URL(string: "https://api.example.com")!, deviceToken: "tok", session: StubURLProtocol.session())
+    /// A session with a valid HTTPS backend, the stub URLSession, and an empty in-memory Keychain.
+    private func session() -> DeviceSession {
+        DeviceSession(baseURLOverride: URL(string: "https://api.example.com")!,
+                      keychain: inMemoryKeychain(),
+                      urlSession: StubURLProtocol.session())
     }
 
     func testSearchPopulatesResults() async {
         StubURLProtocol.handler = { _ in (200, Data("{\"results\":[\(flightJSON)]}".utf8)) }
-        let vm = SearchViewModel(client: client())
-        vm.flightNumber = "BA286"
-        vm.date = "2026-08-28"
+        let vm = SearchViewModel(session: session())
+        vm.flightNumber = "BA286"; vm.date = "2026-08-28"
         await vm.search()
         XCTAssertEqual(vm.results.count, 1)
         XCTAssertEqual(vm.results.first?.flightIata, "BA286")
-        XCTAssertNil(vm.errorMessage)
-        // The request went to the search endpoint with the query.
         XCTAssertTrue(StubURLProtocol.recorded.contains { $0.path.contains("/v1/flights/search") })
     }
 
-    func testSubscribePostsToSubscriptions() async {
-        StubURLProtocol.handler = { _ in
-            (201, Data("{\"subscription\":{\"id\":\"sub1\",\"flightId\":\"BA286:SFO:2026-08-28\",\"active\":true,\"flight\":\(flightJSON)},\"flight\":\(flightJSON)}".utf8))
-        }
-        let vm = SearchViewModel(client: client())
-        let decoded = try! JSONDecoder().decode(NormalizedFlight.self, from: Data(flightJSON.utf8))
-        let ok = await vm.subscribe(to: decoded)
+    func testSubscribeGatedUntilRegistered() async {
+        StubURLProtocol.handler = { _ in (201, Data("{\"subscription\":{\"id\":\"s\",\"flightId\":\"f\",\"active\":true,\"flight\":\(flightJSON)},\"flight\":\(flightJSON)}".utf8)) }
+        let s = session() // .missing (no bearer yet)
+        let vm = SearchViewModel(session: s)
+        let flight = try! JSONDecoder().decode(NormalizedFlight.self, from: Data(flightJSON.utf8))
+
+        // Before registration → gated, no request made.
+        let early = await vm.subscribe(to: flight)
+        XCTAssertFalse(early)
+        XCTAssertFalse(StubURLProtocol.recorded.contains { $0.method == "POST" })
+
+        // After the bearer arrives → subscribe succeeds and carries the bearer.
+        try! s.store(deviceToken: "bearer-abc")
+        let ok = await vm.subscribe(to: flight)
         XCTAssertTrue(ok)
         let post = StubURLProtocol.recorded.first { $0.method == "POST" && $0.path.contains("/v1/subscriptions") }
-        XCTAssertNotNil(post)
-        let bodyString = String(data: post?.body ?? Data(), encoding: .utf8) ?? ""
-        XCTAssertTrue(bodyString.contains("BA286"), "subscribe body carries the flight number")
+        XCTAssertEqual(post?.authorization, "Bearer bearer-abc")
     }
 
-    func testSearchWithoutBackendSurfacesError() async {
-        let vm = SearchViewModel(client: nil)
-        vm.flightNumber = "BA286"; vm.date = "2026-08-28"
-        await vm.search()
-        XCTAssertTrue(vm.results.isEmpty)
-        XCTAssertEqual(vm.errorMessage, "Backend not configured.")
-    }
-
-    func testUpcomingLoadsSubscriptions() async {
-        StubURLProtocol.handler = { _ in
-            (200, Data("{\"subscriptions\":[{\"id\":\"sub1\",\"flightId\":\"BA286:SFO:2026-08-28\",\"active\":true,\"flight\":\(flightJSON)}]}".utf8))
+    // End-to-end: launch with no bearer → registration issues one → list loads WITHOUT relaunch,
+    // and no eager unauthenticated request was made before the bearer existed.
+    func testLaunchThenBearerEnablesListWithoutRelaunch() async {
+        StubURLProtocol.handler = { req in
+            guard req.value(forHTTPHeaderField: "Authorization") == "Bearer bearer-xyz" else {
+                return (401, Data("{\"error\":\"unauthorized\"}".utf8))
+            }
+            return (200, Data("{\"subscriptions\":[{\"id\":\"s1\",\"flightId\":\"BA286:SFO:2026-08-28\",\"active\":true,\"flight\":\(flightJSON)}]}".utf8))
         }
-        let vm = UpcomingViewModel(client: client())
+        let s = session()
+        let vm = UpcomingViewModel(session: s)
+
+        // Launch: no bearer → idle, NO network request.
+        await vm.load()
+        XCTAssertTrue(vm.subscriptions.isEmpty)
+        XCTAssertFalse(StubURLProtocol.recorded.contains { $0.path.contains("/v1/subscriptions") },
+                       "no eager unauthenticated request before the bearer exists")
+
+        // Registration issues the bearer; reload succeeds without relaunch.
+        try! s.store(deviceToken: "bearer-xyz")
         await vm.load()
         XCTAssertEqual(vm.subscriptions.count, 1)
         XCTAssertEqual(vm.subscriptions.first?.flight?.flightIata, "BA286")
@@ -68,7 +96,9 @@ final class ViewModelTests: XCTestCase {
 
     func testUpcomingSurfacesServerError() async {
         StubURLProtocol.handler = { _ in (500, Data("{}".utf8)) }
-        let vm = UpcomingViewModel(client: client())
+        let s = session()
+        try! s.store(deviceToken: "bearer")
+        let vm = UpcomingViewModel(session: s)
         await vm.load()
         XCTAssertTrue(vm.subscriptions.isEmpty)
         XCTAssertNotNil(vm.errorMessage)

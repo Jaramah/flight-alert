@@ -98,9 +98,10 @@ project is prepared for this:
    `AppIcon` set incl. the **1024×1024** marketing icon) and wire `ASSETCATALOG_COMPILER_APPICON_NAME`.
    The repo ships no icon yet — this is an owner branding decision.
 2. **App Store Connect app record** for `com.jarasoh.flightalert`: set name, primary language,
-   category, and — required before external testing — a **privacy policy URL** and the App
-   Privacy answers. Each uploaded build needs a **unique build number** (`CURRENT_PROJECT_VERSION`);
-   bump it per upload (marketing version `0.1.0` can stay).
+   category, bundle ID, and SKU. A **privacy policy URL is required app information** (not
+   external-testing-only) and the App Privacy answers must be completed. Each uploaded build needs
+   a **unique build number** (`CURRENT_PROJECT_VERSION`); bump it per upload (marketing version
+   `0.1.0` can stay).
 3. **Xcode signing:** sign in with the Apple Developer account, select the **Team** under Signing
    & Capabilities (automatic signing), confirm **Push Notifications** is present.
 4. **Archive + inspect:** **Product → Archive** (Release). In the Organizer, before uploading,

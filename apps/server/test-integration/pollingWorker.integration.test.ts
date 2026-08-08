@@ -49,7 +49,7 @@ test('a flight that reaches a terminal state stops being polled', async () => {
   // The flight is cancelled (terminal) by the end of the timeline → no longer claimable.
   const { rows } = await pool.query(`SELECT terminal_at FROM flights WHERE id=$1`, [flight().id]);
   assert.notEqual(rows[0].terminal_at, null, 'terminal_at set');
-  const claimed = await repo.claimFlightsToPoll(new Date(nowMs + 3_600_000).toISOString());
+  const claimed = await repo.claimFlightsToPoll('w', new Date(nowMs + 3_600_000).toISOString());
   assert.equal(claimed.length, 0, 'terminal flight is not claimed again');
 });
 
@@ -76,8 +76,8 @@ test('concurrent pollers never claim the same flight (FOR UPDATE SKIP LOCKED)', 
   }
   const now = '2026-08-28T10:00:00.000Z';
   const [a, b] = await Promise.all([
-    repo.claimFlightsToPoll(now, { limit: 100 }),
-    repo.claimFlightsToPoll(now, { limit: 100 }),
+    repo.claimFlightsToPoll('wA', now, { limit: 100 }),
+    repo.claimFlightsToPoll('wB', now, { limit: 100 }),
   ]);
   const ids = [...a, ...b].map((f) => f.id);
   assert.equal(new Set(ids).size, ids.length, 'no flight claimed by both pollers');
@@ -89,4 +89,91 @@ test('polling with no tracked flights is a no-op', async () => {
   const s = await worker.tick();
   assert.equal(s.claimed, 0);
   assert.equal(s.enqueued, 0);
+});
+
+test('a stale poller after reclaim performs zero writes (no next_poll_at overwrite)', async () => {
+  await seedDeviceAndSubscription(pool, repo);
+
+  // W1 claims and stalls (never applies).
+  const t0 = '2026-08-28T10:00:00.000Z';
+  const [w1] = await repo.claimFlightsToPoll('W1', t0, { leaseSeconds: 30 });
+  assert.ok(w1);
+
+  // Lease expires; W2 reclaims and completes (applies + schedules).
+  const t1 = '2026-08-28T10:00:40.000Z';
+  const [w2] = await repo.claimFlightsToPoll('W2', t1, { leaseSeconds: 30 });
+  assert.ok(w2);
+  assert.notEqual(w1!.claimToken, w2!.claimToken);
+  const w2Next = '2026-08-28T10:07:00.000Z';
+  const r2 = await repo.applyObservationForClaim(
+    flight({ sourceUpdatedAt: '2026-08-28T09:00:00.000Z', gate: 'A10' }),
+    { workerId: 'W2', claimToken: w2!.claimToken },
+    w2Next,
+  );
+  assert.equal(r2.won, true);
+  const afterW2 = await pool.query(`SELECT next_poll_at, poll_worker_id FROM flights WHERE id=$1`, [flight().id]);
+  assert.equal(afterW2.rows[0].poll_worker_id, null, 'W2 released the claim');
+
+  // Stale W1 returns and tries to apply with its OLD token → zero writes.
+  const r1 = await repo.applyObservationForClaim(
+    flight({ sourceUpdatedAt: '2026-08-28T09:05:00.000Z', gate: 'A15' }),
+    { workerId: 'W1', claimToken: w1!.claimToken },
+    '2026-08-28T23:00:00.000Z',
+  );
+  assert.equal(r1.won, false, 'stale worker wins nothing');
+  const afterW1 = await pool.query(`SELECT next_poll_at FROM flights WHERE id=$1`, [flight().id]);
+  assert.equal(afterW1.rows[0].next_poll_at.toISOString(), afterW2.rows[0].next_poll_at.toISOString(),
+    'W1 did not overwrite W2 next_poll_at');
+  const states = await pool.query(`SELECT count(*)::int n FROM flight_states WHERE flight_id=$1`, [flight().id]);
+  assert.equal(states.rows[0].n, 1, 'only W2 appended a state');
+});
+
+test('provider failure reschedules the claimed flight with bounded exponential backoff (fenced)', async () => {
+  await seedDeviceAndSubscription(pool, repo);
+  const now = '2026-08-28T10:00:00.000Z';
+  const nowMs = Date.parse(now);
+
+  for (const [attempt, expectSec] of [[1, 30], [2, 60], [3, 120]] as const) {
+    const [c] = await repo.claimFlightsToPoll('W', now, { leaseSeconds: 30 });
+    assert.ok(c, `claimable on attempt ${attempt}`);
+    const res = await repo.reschedulePollFailure(c!.id, { workerId: 'W', claimToken: c!.claimToken }, now);
+    assert.equal(res.won, true);
+    assert.equal(res.nextFailCount, attempt);
+    const { rows } = await pool.query(`SELECT next_poll_at FROM flights WHERE id=$1`, [flight().id]);
+    const deltaSec = (rows[0].next_poll_at.getTime() - nowMs) / 1000;
+    assert.equal(deltaSec, expectSec, `backoff after ${attempt} failures`);
+    // Move "now" past the backoff so the next iteration can re-claim.
+    // (claimFlightsToPoll uses `now` = the string above; advance it by re-seeding next_poll_at.)
+    await pool.query(`UPDATE flights SET next_poll_at = $2::timestamptz WHERE id=$1`, [flight().id, now]);
+  }
+});
+
+test('a stale reschedule (wrong token) writes nothing', async () => {
+  await seedDeviceAndSubscription(pool, repo);
+  const now = '2026-08-28T10:00:00.000Z';
+  const [c] = await repo.claimFlightsToPoll('W1', now);
+  const res = await repo.reschedulePollFailure(c!.id, { workerId: 'W2', claimToken: 'bogus' }, now);
+  assert.equal(res.won, false);
+  const { rows } = await pool.query(`SELECT poll_fail_count FROM flights WHERE id=$1`, [flight().id]);
+  assert.equal(rows[0].poll_fail_count, 0, 'fail count untouched by a stale worker');
+});
+
+test('the polling worker survives a throwing provider and start()/stop() drains cleanly', async () => {
+  await seedDeviceAndSubscription(pool, repo);
+  const throwingProvider = {
+    name: 'boom',
+    capabilities: { hasGate: true, hasTerminal: true, hasWebhooks: false, freshnessSeconds: 60 },
+    async search() { return []; },
+    async fetch() { throw new Error('provider down'); },
+  };
+  const worker = new PollingWorker(repo, throwingProvider, { now: () => '2026-08-28T10:00:00.000Z', intervalMs: 15 });
+  // A throwing provider does not crash the tick; the flight is rescheduled (notFound).
+  const s = await worker.tick();
+  assert.equal(s.claimed, 1);
+  assert.equal(s.notFound, 1);
+  assert.equal(s.polled, 0);
+
+  worker.start();
+  await new Promise((r) => setTimeout(r, 50));
+  await worker.stop(); // drains without throwing
 });

@@ -1,8 +1,8 @@
 import Foundation
 
-/// Drives flight search + subscribe against the backend. All network is via the injected
-/// `APIClient` (nil when the backend URL is unconfigured → surfaced as an error, never a
-/// hardcoded success).
+/// Drives flight search + subscribe against the backend. Builds a FRESH client per request from
+/// the session (never snapshots a nil-bearer client), so a bearer issued after launch is used
+/// without relaunch. Subscribe (which requires auth) is gated on `credentialState == .present`.
 @MainActor
 final class SearchViewModel: ObservableObject {
     @Published var flightNumber: String = ""
@@ -11,14 +11,15 @@ final class SearchViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var isBusy: Bool = false
 
-    private let client: APIClient?
+    private let session: DeviceSession
 
-    init(client: APIClient?) {
-        self.client = client
+    init(session: DeviceSession) {
+        self.session = session
     }
 
+    /// Flight search is unauthenticated — it only needs a configured backend.
     func search() async {
-        guard let client else { errorMessage = "Backend not configured."; return }
+        guard let client = session.makeClient() else { errorMessage = "Backend not configured."; return }
         let number = flightNumber.trimmingCharacters(in: .whitespaces)
         guard !number.isEmpty, !date.isEmpty else { errorMessage = "Enter a flight number and date."; return }
         isBusy = true
@@ -31,9 +32,12 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
-    /// Subscribe to a flight. Returns true on success.
+    /// Subscribe requires a bearer → gate on `.present`; surface a retryable message otherwise.
     func subscribe(to flight: NormalizedFlight) async -> Bool {
-        guard let client else { errorMessage = "Backend not configured."; return false }
+        guard case .present = session.credentialState, let client = session.makeClient() else {
+            errorMessage = "Finishing device setup — try again in a moment."
+            return false
+        }
         do {
             _ = try await client.createSubscription(flightNumber: flight.flightIata,
                                                     date: flight.departure.scheduledLocalDate)

@@ -55,34 +55,47 @@ export class PollingWorker {
     const now = this.now();
     const nowMs = Date.parse(now);
     const summary: PollSummary = { claimed: 0, polled: 0, accepted: 0, enqueued: 0, terminal: 0, notFound: 0 };
-    const flights = await this.repo.claimFlightsToPoll(now, { leaseSeconds: this.leaseSeconds, limit: this.batchLimit });
+    const flights = await this.repo.claimFlightsToPoll(this.workerId, now, {
+      leaseSeconds: this.leaseSeconds,
+      limit: this.batchLimit,
+    });
     summary.claimed = flights.length;
 
     for (const f of flights) {
+      const fence = { workerId: this.workerId, claimToken: f.claimToken };
       const ref: FlightRef = {
         flightNumber: f.flightIata,
         departureAirport: f.depAirport,
         date: f.flightLocalDate,
         ...(f.providerRef !== null ? { providerRef: f.providerRef } : {}),
       };
-      const snapshot = await this.provider.fetch(ref);
-      if (snapshot === null) {
-        summary.notFound += 1;
-        continue; // leave the lease; retried next window
-      }
-      summary.polled += 1;
-      const result = await this.repo.applyObservationTx(snapshot);
-      if (result.accepted) summary.accepted += 1;
-      summary.enqueued += result.enqueued;
 
-      // A terminal observation has already stamped terminal_at (excluded from future claims);
-      // otherwise schedule the next poll from the adaptive cadence.
+      // Isolate each flight: a provider failure/absence reschedules THIS flight with bounded
+      // backoff and does not abort the rest of the batch.
+      let snapshot;
+      try {
+        snapshot = await this.provider.fetch(ref);
+      } catch {
+        await this.repo.reschedulePollFailure(f.id, fence, now);
+        summary.notFound += 1;
+        continue;
+      }
+      if (snapshot === null) {
+        await this.repo.reschedulePollFailure(f.id, fence, now);
+        summary.notFound += 1;
+        continue;
+      }
+
+      summary.polled += 1;
       const delaySec = nextPollDelaySeconds(snapshot, nowMs);
-      if (delaySec === null) {
-        summary.terminal += 1;
-      } else {
-        const next = new Date(nowMs + delaySec * 1000).toISOString();
-        await this.repo.setNextPoll(f.id, next);
+      const nextPollAt = delaySec === null ? null : new Date(nowMs + delaySec * 1000).toISOString();
+      // Fenced: applies the observation, schedules the next poll, and releases the claim atomically.
+      // A stale poller (reclaimed lease) wins nothing and writes nothing.
+      const result = await this.repo.applyObservationForClaim(snapshot, fence, nextPollAt);
+      if (result.won) {
+        if (result.accepted) summary.accepted += 1;
+        summary.enqueued += result.enqueued;
+        if (delaySec === null) summary.terminal += 1;
       }
     }
     return summary;

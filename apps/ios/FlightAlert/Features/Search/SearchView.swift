@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SearchView: View {
-    @StateObject private var model = SearchViewModel(client: DeviceSession.shared.makeClient())
+    @StateObject private var model = SearchViewModel(session: DeviceSession.shared)
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {

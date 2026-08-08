@@ -28,6 +28,8 @@ export interface PollableFlight {
   depAirport: string;
   flightLocalDate: string;
   providerRef: string | null;
+  /** This poller's fencing token for the claim — pass it back to the fenced write methods. */
+  claimToken: string;
 }
 
 export interface ApplyObservationResult {
@@ -310,6 +312,7 @@ export class PgRepository {
    * lease). Uses the canonical CTE `FOR UPDATE SKIP LOCKED` dequeue.
    */
   async claimFlightsToPoll(
+    workerId: string,
     now: string,
     opts: { leaseSeconds?: number; limit?: number } = {},
   ): Promise<PollableFlight[]> {
@@ -324,11 +327,13 @@ export class PgRepository {
          LIMIT $3
        )
        UPDATE flights f
-         SET next_poll_at = $1::timestamptz + make_interval(secs => $2::float8)
+         SET next_poll_at = $1::timestamptz + make_interval(secs => $2::float8),
+             poll_worker_id = $4,
+             poll_claim_token = gen_random_uuid()::text
        FROM due WHERE f.id = due.id
        RETURNING f.id, f.flight_iata, f.dep_airport,
-         to_char(f.flight_local_date, 'YYYY-MM-DD') AS flight_local_date, f.provider_ref`,
-      [now, leaseSeconds, limit],
+         to_char(f.flight_local_date, 'YYYY-MM-DD') AS flight_local_date, f.provider_ref, f.poll_claim_token`,
+      [now, leaseSeconds, limit, workerId],
     );
     return rows.map((r) => ({
       id: r.id,
@@ -336,15 +341,8 @@ export class PgRepository {
       depAirport: r.dep_airport,
       flightLocalDate: r.flight_local_date,
       providerRef: r.provider_ref,
+      claimToken: r.poll_claim_token,
     }));
-  }
-
-  /** Set a flight's next poll time (called after a successful poll, from the cadence). */
-  async setNextPoll(flightId: string, nextPollAt: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE flights SET next_poll_at = $2::timestamptz WHERE id = $1 AND terminal_at IS NULL`,
-      [flightId, nextPollAt],
-    );
   }
 
   async deactivateSubscription(deviceId: string, subscriptionId: string): Promise<boolean> {
@@ -369,67 +367,152 @@ export class PgRepository {
       await client.query('BEGIN');
       await this.upsertFlight(client, flight);
       const { rows } = await client.query(`SELECT * FROM flights WHERE id = $1 FOR UPDATE`, [flight.id]);
-      const state = stateFromRow(rows[0]);
+      const applied = await this.applyObservationLocked(client, flight, rows[0]);
+      await client.query('COMMIT');
+      return applied;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
 
-      const result = applySnapshot(state, flight);
-      if (!result.accepted) {
-        await client.query('COMMIT');
-        return { accepted: false, observationVersion: state.observationVersion, enqueued: 0 };
+  /**
+   * Core observation apply, run against an already-locked flight row. Advances ordering/version/
+   * state, appends the snapshot, and enqueues subscriber alerts. Shared by the direct apply and
+   * the fenced poll apply.
+   */
+  private async applyObservationLocked(
+    client: pg.PoolClient,
+    flight: NormalizedFlight,
+    row: Parameters<typeof stateFromRow>[0],
+  ): Promise<ApplyObservationResult> {
+    const state = stateFromRow(row);
+    const result = applySnapshot(state, flight);
+    if (!result.accepted) {
+      return { accepted: false, observationVersion: state.observationVersion, enqueued: 0 };
+    }
+    const ns = result.state;
+    const terminalAt = TERMINAL_STATUSES.has(flight.status) ? flight.observedAt : null;
+
+    await client.query(
+      `UPDATE flights SET
+         last_applied_source_updated_at = $2,
+         last_applied_source_sequence   = $3,
+         observation_version            = $4,
+         last_notified_delay_minutes    = $5,
+         last_notified_gate             = $6,
+         last_notified_terminal         = $7,
+         cancellation_notified          = $8,
+         terminal_at                    = COALESCE($9, terminal_at)
+       WHERE id = $1`,
+      [
+        flight.id,
+        ns.lastAppliedSourceUpdatedAt,
+        ns.lastAppliedSourceSequence,
+        ns.observationVersion,
+        ns.lastNotifiedDelayMinutes,
+        ns.lastNotifiedGate,
+        ns.lastNotifiedTerminal,
+        ns.cancellationNotified,
+        terminalAt,
+      ],
+    );
+    await client.query(
+      `INSERT INTO flight_states (flight_id, snapshot, source_updated_at, source_sequence, observation_version)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [flight.id, JSON.stringify(flight), flight.sourceUpdatedAt, flight.sourceSequence, ns.observationVersion],
+    );
+
+    const subs = await client.query(
+      `SELECT id FROM subscriptions WHERE flight_id = $1 AND active`,
+      [flight.id],
+    );
+    let enqueued = 0;
+    for (const alert of result.alerts) {
+      for (const sub of subs.rows) {
+        const perSubKey = `${alert.dedupeKey}|${sub.id}`;
+        const ins = await client.query(
+          `INSERT INTO alerts (flight_id, subscription_id, type, dedupe_key, payload)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (subscription_id, dedupe_key) DO NOTHING`,
+          [flight.id, sub.id, alert.type, perSubKey, JSON.stringify(alert)],
+        );
+        enqueued += ins.rowCount ?? 0;
       }
-      const ns = result.state;
-      const terminalAt = TERMINAL_STATUSES.has(flight.status) ? flight.observedAt : null;
+    }
+    return { accepted: true, observationVersion: ns.observationVersion, enqueued };
+  }
 
+  /**
+   * Apply a polled observation FENCED by the poll claim: in one transaction, lock the flight,
+   * verify it is still owned by (workerId, claimToken), apply the observation, schedule the next
+   * poll, reset the failure counter, and release the claim. A stale poller whose lease was
+   * reclaimed matches nothing and performs ZERO writes — no next_poll_at overwrite. `nextPollAt`
+   * is null for a terminal observation (its terminal_at excludes it from future claims).
+   */
+  async applyObservationForClaim(
+    flight: NormalizedFlight,
+    fence: { workerId: string; claimToken: string },
+    nextPollAt: string | null,
+  ): Promise<{ won: boolean; accepted: boolean; enqueued: number }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(`SELECT * FROM flights WHERE id = $1 FOR UPDATE`, [flight.id]);
+      if (rows.length === 0 || rows[0].poll_worker_id !== fence.workerId || rows[0].poll_claim_token !== fence.claimToken) {
+        await client.query('ROLLBACK');
+        return { won: false, accepted: false, enqueued: 0 };
+      }
+      const applied = await this.applyObservationLocked(client, flight, rows[0]);
       await client.query(
         `UPDATE flights SET
-           last_applied_source_updated_at = $2,
-           last_applied_source_sequence   = $3,
-           observation_version            = $4,
-           last_notified_delay_minutes    = $5,
-           last_notified_gate             = $6,
-           last_notified_terminal         = $7,
-           cancellation_notified          = $8,
-           terminal_at                    = COALESCE($9, terminal_at)
+           next_poll_at = COALESCE($2::timestamptz, next_poll_at),
+           poll_fail_count = 0,
+           poll_worker_id = NULL, poll_claim_token = NULL
          WHERE id = $1`,
-        [
-          flight.id,
-          ns.lastAppliedSourceUpdatedAt,
-          ns.lastAppliedSourceSequence,
-          ns.observationVersion,
-          ns.lastNotifiedDelayMinutes,
-          ns.lastNotifiedGate,
-          ns.lastNotifiedTerminal,
-          ns.cancellationNotified,
-          terminalAt,
-        ],
+        [flight.id, nextPollAt],
       );
-
-      await client.query(
-        `INSERT INTO flight_states (flight_id, snapshot, source_updated_at, source_sequence, observation_version)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [flight.id, JSON.stringify(flight), flight.sourceUpdatedAt, flight.sourceSequence, ns.observationVersion],
-      );
-
-      const subs = await client.query(
-        `SELECT id, device_id FROM subscriptions WHERE flight_id = $1 AND active`,
-        [flight.id],
-      );
-
-      let enqueued = 0;
-      for (const alert of result.alerts) {
-        for (const sub of subs.rows) {
-          const perSubKey = `${alert.dedupeKey}|${sub.id}`;
-          const ins = await client.query(
-            `INSERT INTO alerts (flight_id, subscription_id, type, dedupe_key, payload)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (subscription_id, dedupe_key) DO NOTHING`,
-            [flight.id, sub.id, alert.type, perSubKey, JSON.stringify(alert)],
-          );
-          enqueued += ins.rowCount ?? 0;
-        }
-      }
-
       await client.query('COMMIT');
-      return { accepted: true, observationVersion: ns.observationVersion, enqueued };
+      return { won: true, accepted: applied.accepted, enqueued: applied.enqueued };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * A provider fetch failed for a claimed flight: FENCED, bump the failure counter and reschedule
+   * with bounded exponential backoff, then release the claim. Isolated per flight; a stale poller
+   * writes nothing. Returns { won, nextFailCount }.
+   */
+  async reschedulePollFailure(
+    flightId: string,
+    fence: { workerId: string; claimToken: string },
+    now: string,
+  ): Promise<{ won: boolean; nextFailCount: number }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(`SELECT poll_worker_id, poll_claim_token, poll_fail_count FROM flights WHERE id=$1 FOR UPDATE`, [flightId]);
+      if (rows.length === 0 || rows[0].poll_worker_id !== fence.workerId || rows[0].poll_claim_token !== fence.claimToken) {
+        await client.query('ROLLBACK');
+        return { won: false, nextFailCount: 0 };
+      }
+      const next = (rows[0].poll_fail_count as number) + 1;
+      await client.query(
+        `UPDATE flights SET
+           poll_fail_count = $2,
+           next_poll_at = $3::timestamptz + make_interval(secs => LEAST(30 * power(2, $2 - 1)::float8, 3600)),
+           poll_worker_id = NULL, poll_claim_token = NULL
+         WHERE id = $1`,
+        [flightId, next, now],
+      );
+      await client.query('COMMIT');
+      return { won: true, nextFailCount: next };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;

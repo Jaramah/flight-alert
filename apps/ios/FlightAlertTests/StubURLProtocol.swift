@@ -5,8 +5,8 @@ import Foundation
 final class StubURLProtocol: URLProtocol {
     /// (statusCode, body) resolver keyed off the request. Set per test.
     static var handler: ((URLRequest) -> (Int, Data))?
-    /// Records the requests seen (method + path + body), for assertions.
-    static var recorded: [(method: String, path: String, body: Data?)] = []
+    /// Records the requests seen (method + path + body + Authorization), for assertions.
+    static var recorded: [(method: String, path: String, body: Data?, authorization: String?)] = []
 
     static func reset() {
         handler = nil
@@ -36,7 +36,8 @@ final class StubURLProtocol: URLProtocol {
             }
             return data
         }
-        Self.recorded.append((request.httpMethod ?? "GET", request.url?.path ?? "", bodyData))
+        Self.recorded.append((request.httpMethod ?? "GET", request.url?.path ?? "", bodyData,
+                              request.value(forHTTPHeaderField: "Authorization")))
 
         guard let handler = Self.handler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))

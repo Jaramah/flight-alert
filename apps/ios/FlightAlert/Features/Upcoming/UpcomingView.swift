@@ -1,7 +1,8 @@
 import SwiftUI
 
 struct UpcomingView: View {
-    @StateObject private var model = UpcomingViewModel(client: DeviceSession.shared.makeClient())
+    @ObservedObject private var session = DeviceSession.shared
+    @StateObject private var model = UpcomingViewModel(session: DeviceSession.shared)
 
     var body: some View {
         NavigationStack {
@@ -24,7 +25,8 @@ struct UpcomingView: View {
             }
             .navigationDestination(for: SubscriptionSummary.self) { FlightDetailView(subscription: $0) }
             .refreshable { await model.load() }
-            .task { await model.load() }
+            // Re-run when the bearer changes (nil → issued after registration): loads without relaunch.
+            .task(id: session.deviceToken) { await model.load() }
         }
     }
 }

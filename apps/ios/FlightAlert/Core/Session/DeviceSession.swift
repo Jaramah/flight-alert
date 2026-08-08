@@ -32,6 +32,7 @@ final class DeviceSession: ObservableObject {
     private(set) var readError: Error?
 
     private let keychain: KeychainStore
+    private let urlSession: URLSession
 
     /// Strict validation: an absolute `https://` URL with a non-empty host that is NOT the
     /// shipped placeholder. Returns nil otherwise. Pure — no environment policy, so it is
@@ -58,8 +59,9 @@ final class DeviceSession: ObservableObject {
         #endif
     }
 
-    init(baseURLOverride: URL? = nil, keychain: KeychainStore = KeychainStore()) {
+    init(baseURLOverride: URL? = nil, keychain: KeychainStore = KeychainStore(), urlSession: URLSession = .shared) {
         self.keychain = keychain
+        self.urlSession = urlSession
         if let o = baseURLOverride {
             backendConfig = .configured(o)
         } else if let u = Self.resolveBaseURL(Bundle.main.object(forInfoDictionaryKey: "FlightAlertAPIBaseURL") as? String) {
@@ -105,9 +107,11 @@ final class DeviceSession: ObservableObject {
         self.credentialState = .missing
     }
 
-    /// A configured API client, or nil when the backend URL is not configured (fail-closed).
+    /// A configured API client with the CURRENT bearer, or nil when the backend URL is not
+    /// configured (fail-closed). Build one PER REQUEST so a bearer issued after launch is used
+    /// without relaunch (never snapshot a nil-bearer client).
     func makeClient() -> APIClient? {
         guard case .configured(let u) = backendConfig else { return nil }
-        return APIClient(baseURL: u, deviceToken: deviceToken)
+        return APIClient(baseURL: u, deviceToken: deviceToken, session: urlSession)
     }
 }
