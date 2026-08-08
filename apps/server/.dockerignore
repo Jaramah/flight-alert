@@ -1,0 +1,9 @@
+node_modules
+npm-debug.log
+test
+test-integration
+scripts/run-integration.sh
+.env
+*.p8
+Dockerfile
+.dockerignore

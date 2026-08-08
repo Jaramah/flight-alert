@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "node --watch --experimental-strip-types src/index.ts",
     "start": "node --experimental-strip-types src/index.ts",
+    "migrate": "node --experimental-strip-types scripts/migrate.ts",
     "test": "node --test --experimental-strip-types 'test/**/*.test.ts'",
     "test:integration": "bash scripts/run-integration.sh",
     "typecheck": "tsc --noEmit"

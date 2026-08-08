@@ -70,6 +70,14 @@ export class PgRepository {
     this.pool = pool;
   }
 
+  /**
+   * Readiness probe: verify the database is reachable. Throws if the pool cannot acquire a
+   * connection or run a trivial query, so `/v1/ready` can report 503 until Postgres is up.
+   */
+  async ping(): Promise<void> {
+    await this.pool.query('SELECT 1');
+  }
+
   // ---- Devices / auth -------------------------------------------------------
 
   /**
