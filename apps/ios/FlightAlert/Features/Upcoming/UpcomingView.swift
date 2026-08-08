@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct UpcomingView: View {
     @ObservedObject private var session = DeviceSession.shared
@@ -7,6 +8,7 @@ struct UpcomingView: View {
     var body: some View {
         NavigationStack {
             List {
+                registrationBanner
                 if let msg = model.errorMessage {
                     Text(msg).foregroundStyle(.secondary)
                 }
@@ -27,6 +29,29 @@ struct UpcomingView: View {
             .refreshable { await model.load() }
             // Re-run when the bearer changes (nil → issued after registration): loads without relaunch.
             .task(id: session.deviceToken) { await model.load() }
+        }
+    }
+
+    /// Surfaces registration progress/failure with an explicit, safe retry action.
+    @ViewBuilder private var registrationBanner: some View {
+        switch session.registrationState {
+        case .registering:
+            Label("Setting up notifications…", systemImage: "clock")
+                .foregroundStyle(.secondary)
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 6) {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                Button("Retry setup") {
+                    Task {
+                        await session.retryRegistration {
+                            UIApplication.shared.registerForRemoteNotifications()
+                        }
+                    }
+                }
+            }
+        case .idle, .registered:
+            EmptyView()
         }
     }
 }

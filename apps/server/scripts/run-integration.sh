@@ -48,7 +48,7 @@ export LC_ALL=C LANG=C
 export DATABASE_URL="postgres://flightalert@127.0.0.1:${PORT}/flightalert"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MIGRATION="${SCRIPT_DIR}/../src/db/migrations/001_init.sql"
+MIGRATION_DIR="${SCRIPT_DIR}/../src/db/migrations"
 
 cleanup() {
   "${BIN}/pg_ctl" -D "${PGDATA}" -w -t 20 stop >/dev/null 2>&1 || true
@@ -70,8 +70,9 @@ echo "temp cluster path: ${PGDATA} (port ${PORT})"
   -w -t 30 start >/dev/null
 "${BIN}/psql" -h 127.0.0.1 -p "${PORT}" -U flightalert -d postgres \
   -v ON_ERROR_STOP=1 -c "CREATE DATABASE flightalert;" >/dev/null
-"${BIN}/psql" -h 127.0.0.1 -p "${PORT}" -U flightalert -d flightalert \
-  -v ON_ERROR_STOP=1 -f "${MIGRATION}" >/dev/null
+for m in "${MIGRATION_DIR}"/*.sql; do
+  "${BIN}/psql" -h 127.0.0.1 -p "${PORT}" -U flightalert -d flightalert -v ON_ERROR_STOP=1 -f "$m" >/dev/null
+done
 echo "migrations applied; running integration suite…"
 
 cd "${SCRIPT_DIR}/.."

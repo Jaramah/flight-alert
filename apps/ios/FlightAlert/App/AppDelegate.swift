@@ -1,14 +1,12 @@
 import UIKit
 import UserNotifications
 
-/// Bridges UIKit's remote-notification registration callbacks into the app. This is the
-/// piece a SwiftUI `App` lacks on its own: `registerForRemoteNotifications()` must be
-/// called on the main thread, and the resulting APNs token arrives here — we forward it to
-/// the backend via `PushRegistrationManager` (finding 4).
+/// Bridges UIKit's remote-notification registration callbacks into the shared `DeviceSession`,
+/// which owns the registration lifecycle (state + retry). A SwiftUI `App` lacks this bridge on
+/// its own: `registerForRemoteNotifications()` must be called on the main thread and the APNs
+/// token/error arrive here (finding 4).
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    private let pushManager = PushRegistrationManager(session: .shared)
-
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -23,9 +21,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             let granted = try await UNUserNotificationCenter.current()
                 .requestAuthorization(options: [.alert, .sound, .badge])
             guard granted else { return }
-            await MainActor.run { UIApplication.shared.registerForRemoteNotifications() }
+            UIApplication.shared.registerForRemoteNotifications()
         } catch {
-            // Authorization failure is non-fatal; the user can enable notifications later.
+            DeviceSession.shared.registrationFailedAPNs()
         }
     }
 
@@ -34,26 +32,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
         #if DEBUG
-        // DEBUG-ONLY: print the token so a tester can capture it for the one-device sandbox
-        // push proof (the backend isn't reachable on-device yet). Never compiled into
-        // Release builds — production must not log device tokens.
+        // DEBUG-ONLY: print the token so a tester can capture it for a manual push proof.
+        // Never compiled into Release builds — production must not log device tokens.
         let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
         print("APNs device token (DEBUG, sandbox): \(hex)")
         #endif
-        Task {
-            do {
-                try await pushManager.register(token: deviceToken)
-            } catch {
-                // A registration upload failure should be retried by the app later.
-            }
-        }
+        Task { await DeviceSession.shared.registerAPNsToken(deviceToken) }
     }
 
     func application(
         _ application: UIApplication,
         didFailToRegisterForRemoteNotificationsWithError error: Error
     ) {
-        // Surfaced for logging; registration can be retried on next launch.
+        DeviceSession.shared.registrationFailedAPNs()
     }
 }
 

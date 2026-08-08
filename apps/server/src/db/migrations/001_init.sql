@@ -29,12 +29,7 @@ CREATE TABLE IF NOT EXISTS flights (
   provider_ref                  TEXT,
   next_poll_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
   terminal_at                   TIMESTAMPTZ,             -- set when flight reaches terminal state
-  -- Poll claim fencing: a poller stamps its id + a unique token when it claims a flight, and
-  -- pushes next_poll_at forward (the lease). Observation/schedule writes are fenced on
-  -- (poll_worker_id, poll_claim_token) so a stale poller cannot overwrite a reclaimer's work.
-  poll_worker_id                TEXT,
-  poll_claim_token              TEXT,
-  poll_fail_count               INTEGER NOT NULL DEFAULT 0,
+  -- (poll-claim fencing columns are added by 002_poll_fencing.sql)
   -- Ordering watermark (domain/alerts/types.ts): instant + provider sequence give a total
   -- order; observation_version is the backend-assigned durable monotonic occurrence id.
   last_applied_source_updated_at TIMESTAMPTZ,

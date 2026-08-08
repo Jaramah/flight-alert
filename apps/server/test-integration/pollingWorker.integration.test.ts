@@ -1,6 +1,9 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import type pg from 'pg';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import pg from 'pg';
 import { PgRepository } from '../src/db/repository.ts';
 import { PollingWorker } from '../src/polling/pollingWorker.ts';
 import { MockProvider } from '../src/adapters/provider/mock/MockProvider.ts';
@@ -109,6 +112,7 @@ test('a stale poller after reclaim performs zero writes (no next_poll_at overwri
     flight({ sourceUpdatedAt: '2026-08-28T09:00:00.000Z', gate: 'A10' }),
     { workerId: 'W2', claimToken: w2!.claimToken },
     w2Next,
+    t1, // within W2's lease (t1 + 30s)
   );
   assert.equal(r2.won, true);
   const afterW2 = await pool.query(`SELECT next_poll_at, poll_worker_id FROM flights WHERE id=$1`, [flight().id]);
@@ -119,6 +123,7 @@ test('a stale poller after reclaim performs zero writes (no next_poll_at overwri
     flight({ sourceUpdatedAt: '2026-08-28T09:05:00.000Z', gate: 'A15' }),
     { workerId: 'W1', claimToken: w1!.claimToken },
     '2026-08-28T23:00:00.000Z',
+    t1,
   );
   assert.equal(r1.won, false, 'stale worker wins nothing');
   const afterW1 = await pool.query(`SELECT next_poll_at FROM flights WHERE id=$1`, [flight().id]);
@@ -176,4 +181,55 @@ test('the polling worker survives a throwing provider and start()/stop() drains 
   worker.start();
   await new Promise((r) => setTimeout(r, 50));
   await worker.stop(); // drains without throwing
+});
+
+test('a worker completing AFTER its lease expired (no reclaim) writes nothing', async () => {
+  await seedDeviceAndSubscription(pool, repo);
+  const t0 = '2026-08-28T10:00:00.000Z';
+  const [c] = await repo.claimFlightsToPoll('W1', t0, { leaseSeconds: 30 }); // lease → 10:00:30
+  assert.ok(c);
+  const before = await pool.query(`SELECT next_poll_at FROM flights WHERE id=$1`, [flight().id]);
+
+  // W1 finishes at 10:00:45 — past its own lease; nobody has reclaimed.
+  const late = '2026-08-28T10:00:45.000Z';
+  const r = await repo.applyObservationForClaim(
+    flight({ sourceUpdatedAt: '2026-08-28T09:00:00.000Z', gate: 'A10' }),
+    { workerId: 'W1', claimToken: c!.claimToken },
+    '2026-08-28T10:07:00.000Z',
+    late,
+  );
+  assert.equal(r.won, false, 'expired-lease completion wins nothing');
+  const after = await pool.query(`SELECT next_poll_at FROM flights WHERE id=$1`, [flight().id]);
+  assert.equal(after.rows[0].next_poll_at.toISOString(), before.rows[0].next_poll_at.toISOString(), 'no schedule overwrite');
+  const states = await pool.query(`SELECT count(*)::int n FROM flight_states WHERE flight_id=$1`, [flight().id]);
+  assert.equal(states.rows[0].n, 0, 'no state appended');
+
+  // The failure path is fenced on the lease too.
+  const rf = await repo.reschedulePollFailure(flight().id, { workerId: 'W1', claimToken: c!.claimToken }, late);
+  assert.equal(rf.won, false, 'expired-lease failure write wins nothing');
+});
+
+test('upgrade path: apply 001 then 002 on a fresh database and poll claims work', async () => {
+  const upName = 'flightalert_upgrade';
+  await pool.query(`DROP DATABASE IF EXISTS ${upName}`);
+  await pool.query(`CREATE DATABASE ${upName}`);
+  const upUrl = process.env['DATABASE_URL']!.replace(/\/[^/]+$/, `/${upName}`);
+  const up = new pg.Pool({ connectionString: upUrl });
+  try {
+    const migDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'db', 'migrations');
+    await up.query(readFileSync(join(migDir, '001_init.sql'), 'utf8')); // prior base (no poll cols)
+    await up.query(readFileSync(join(migDir, '002_poll_fencing.sql'), 'utf8')); // additive: poll cols
+    // Idempotent: re-applying 002 is a no-op.
+    await up.query(readFileSync(join(migDir, '002_poll_fencing.sql'), 'utf8'));
+
+    const upRepo = new PgRepository(up);
+    const { deviceId } = await upRepo.registerDevice('t', 'production');
+    await upRepo.createSubscription(deviceId, flight());
+    const claimed = await upRepo.claimFlightsToPoll('w', '2026-08-28T10:00:00.000Z');
+    assert.equal(claimed.length, 1, 'polling works after the additive migration');
+    assert.ok(claimed[0]!.claimToken, 'poll-fencing columns exist post-upgrade');
+  } finally {
+    await up.end();
+    await pool.query(`DROP DATABASE IF EXISTS ${upName}`);
+  }
 });

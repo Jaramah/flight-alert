@@ -329,7 +329,8 @@ export class PgRepository {
        UPDATE flights f
          SET next_poll_at = $1::timestamptz + make_interval(secs => $2::float8),
              poll_worker_id = $4,
-             poll_claim_token = gen_random_uuid()::text
+             poll_claim_token = gen_random_uuid()::text,
+             poll_lease_expires_at = $1::timestamptz + make_interval(secs => $2::float8)
        FROM due WHERE f.id = due.id
        RETURNING f.id, f.flight_iata, f.dep_airport,
          to_char(f.flight_local_date, 'YYYY-MM-DD') AS flight_local_date, f.provider_ref, f.poll_claim_token`,
@@ -456,12 +457,15 @@ export class PgRepository {
     flight: NormalizedFlight,
     fence: { workerId: string; claimToken: string },
     nextPollAt: string | null,
+    now: string,
   ): Promise<{ won: boolean; accepted: boolean; enqueued: number }> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       const { rows } = await client.query(`SELECT * FROM flights WHERE id = $1 FOR UPDATE`, [flight.id]);
-      if (rows.length === 0 || rows[0].poll_worker_id !== fence.workerId || rows[0].poll_claim_token !== fence.claimToken) {
+      // Fence on worker + token AND an unexpired lease: a worker completing after its lease
+      // expired writes nothing, even if nobody has reclaimed yet.
+      if (!ownsLiveClaim(rows[0], fence, now)) {
         await client.query('ROLLBACK');
         return { won: false, accepted: false, enqueued: 0 };
       }
@@ -470,7 +474,7 @@ export class PgRepository {
         `UPDATE flights SET
            next_poll_at = COALESCE($2::timestamptz, next_poll_at),
            poll_fail_count = 0,
-           poll_worker_id = NULL, poll_claim_token = NULL
+           poll_worker_id = NULL, poll_claim_token = NULL, poll_lease_expires_at = NULL
          WHERE id = $1`,
         [flight.id, nextPollAt],
       );
@@ -497,8 +501,11 @@ export class PgRepository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const { rows } = await client.query(`SELECT poll_worker_id, poll_claim_token, poll_fail_count FROM flights WHERE id=$1 FOR UPDATE`, [flightId]);
-      if (rows.length === 0 || rows[0].poll_worker_id !== fence.workerId || rows[0].poll_claim_token !== fence.claimToken) {
+      const { rows } = await client.query(
+        `SELECT poll_worker_id, poll_claim_token, poll_lease_expires_at, poll_fail_count FROM flights WHERE id=$1 FOR UPDATE`,
+        [flightId],
+      );
+      if (!ownsLiveClaim(rows[0], fence, now)) {
         await client.query('ROLLBACK');
         return { won: false, nextFailCount: 0 };
       }
@@ -507,7 +514,7 @@ export class PgRepository {
         `UPDATE flights SET
            poll_fail_count = $2,
            next_poll_at = $3::timestamptz + make_interval(secs => LEAST(30 * power(2, $2 - 1)::float8, 3600)),
-           poll_worker_id = NULL, poll_claim_token = NULL
+           poll_worker_id = NULL, poll_claim_token = NULL, poll_lease_expires_at = NULL
          WHERE id = $1`,
         [flightId, next, now],
       );
@@ -715,6 +722,22 @@ export class PgRepository {
     const { rows } = await this.pool.query(`SELECT observation_version FROM flights WHERE id=$1`, [flightId]);
     return rows.length ? Number(rows[0].observation_version) : 0;
   }
+}
+
+/**
+ * True iff the given locked flight row is still owned by this poll claim AND the lease has not
+ * expired at `now`. A stale worker (token replaced by a reclaimer) OR a worker finishing after
+ * its own lease expired (even with no reclaim yet) fails this check and must write nothing.
+ */
+function ownsLiveClaim(
+  row: { poll_worker_id: string | null; poll_claim_token: string | null; poll_lease_expires_at: Date | null } | undefined,
+  fence: { workerId: string; claimToken: string },
+  now: string,
+): boolean {
+  if (row === undefined) return false;
+  if (row.poll_worker_id !== fence.workerId || row.poll_claim_token !== fence.claimToken) return false;
+  if (row.poll_lease_expires_at === null) return false;
+  return row.poll_lease_expires_at.getTime() > Date.parse(now);
 }
 
 /** Context for the in-transaction success-audit write. */

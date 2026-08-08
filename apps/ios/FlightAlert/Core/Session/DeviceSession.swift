@@ -114,4 +114,72 @@ final class DeviceSession: ObservableObject {
         guard case .configured(let u) = backendConfig else { return nil }
         return APIClient(baseURL: u, deviceToken: deviceToken, session: urlSession)
     }
+
+    // MARK: - Registration lifecycle
+
+    /// Observable registration state for the UI. Messages are SAFE (no token/config values).
+    enum RegistrationState: Equatable {
+        case idle
+        case registering
+        case registered
+        case failed(String)
+    }
+
+    @Published private(set) var registrationState: RegistrationState = .idle
+    /// The APNs token (hex) once the OS delivers it — retained so a retry can re-upload without
+    /// waiting for a new APNs callback.
+    private var apnsTokenHex: String?
+    private var registrationInFlight = false
+
+    private var apnsEnvironment: String {
+        #if DEBUG
+        return "sandbox"
+        #else
+        return "production"
+        #endif
+    }
+
+    /// The OS delivered an APNs device token — upload it to the backend to obtain the bearer.
+    func registerAPNsToken(_ tokenData: Data) async {
+        apnsTokenHex = tokenData.map { String(format: "%02x", $0) }.joined()
+        await uploadRegistration()
+    }
+
+    /// APNs registration itself failed (no token) — surface a retryable error.
+    func registrationFailedAPNs() {
+        guard !registrationInFlight else { return }
+        registrationState = .failed("Couldn’t register for notifications.")
+    }
+
+    /// Explicit retry. If an APNs token is already held, re-upload it; otherwise ask the caller
+    /// to request APNs registration again. No-ops while a registration is in flight or already
+    /// registered (prevents unsafe overlap / duplicate registration).
+    func retryRegistration(requestAPNs: () -> Void) async {
+        guard !registrationInFlight else { return }
+        if case .registered = registrationState { return }
+        if apnsTokenHex != nil {
+            await uploadRegistration()
+        } else {
+            registrationState = .registering
+            requestAPNs()
+        }
+    }
+
+    private func uploadRegistration() async {
+        guard !registrationInFlight else { return }
+        if case .registered = registrationState, deviceToken != nil { return } // idempotent
+        guard let hex = apnsTokenHex else { registrationState = .failed("Missing device token."); return }
+        guard let client = makeClient() else { registrationState = .failed("Backend not configured."); return }
+
+        registrationInFlight = true
+        registrationState = .registering
+        defer { registrationInFlight = false }
+        do {
+            let bearer = try await client.registerDevice(apnsToken: hex, environment: apnsEnvironment)
+            try store(deviceToken: bearer)
+            registrationState = .registered
+        } catch {
+            registrationState = .failed("Couldn’t complete setup. Tap retry.")
+        }
+    }
 }

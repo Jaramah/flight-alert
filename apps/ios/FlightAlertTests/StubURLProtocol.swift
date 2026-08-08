@@ -1,4 +1,21 @@
 import Foundation
+import Security
+@testable import FlightAlert
+
+/// An in-memory-backed KeychainStore so a DeviceSession starts `.missing` and `store()` works.
+func inMemoryKeychain() -> KeychainStore {
+    final class Box { var data: Data? }
+    let box = Box()
+    var kc = KeychainStore()
+    kc.remove = { _ in box.data = nil; return errSecSuccess }
+    kc.add = { attrs, _ in box.data = (attrs as NSDictionary)[kSecValueData as String] as? Data; return errSecSuccess }
+    kc.copy = { _, result in
+        guard let d = box.data else { return errSecItemNotFound }
+        result?.pointee = d as CFData
+        return errSecSuccess
+    }
+    return kc
+}
 
 /// A URLProtocol that returns canned responses so view models / the API client can be tested
 /// deterministically without a live backend (no hardcoded success in the app itself).

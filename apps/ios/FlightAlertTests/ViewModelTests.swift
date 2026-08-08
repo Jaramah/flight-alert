@@ -12,21 +12,6 @@ private let flightJSON = """
 }
 """
 
-/// In-memory Keychain backing so a DeviceSession starts `.missing` and `store()` works.
-private func inMemoryKeychain() -> KeychainStore {
-    final class Box { var data: Data? }
-    let box = Box()
-    var kc = KeychainStore()
-    kc.remove = { _ in box.data = nil; return errSecSuccess }
-    kc.add = { attrs, _ in box.data = (attrs as NSDictionary)[kSecValueData as String] as? Data; return errSecSuccess }
-    kc.copy = { _, result in
-        guard let d = box.data else { return errSecItemNotFound }
-        result?.pointee = d as CFData
-        return errSecSuccess
-    }
-    return kc
-}
-
 @MainActor
 final class ViewModelTests: XCTestCase {
     override func setUp() { StubURLProtocol.reset() }

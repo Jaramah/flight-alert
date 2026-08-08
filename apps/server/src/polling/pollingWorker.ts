@@ -91,7 +91,7 @@ export class PollingWorker {
       const nextPollAt = delaySec === null ? null : new Date(nowMs + delaySec * 1000).toISOString();
       // Fenced: applies the observation, schedules the next poll, and releases the claim atomically.
       // A stale poller (reclaimed lease) wins nothing and writes nothing.
-      const result = await this.repo.applyObservationForClaim(snapshot, fence, nextPollAt);
+      const result = await this.repo.applyObservationForClaim(snapshot, fence, nextPollAt, now);
       if (result.won) {
         if (result.accepted) summary.accepted += 1;
         summary.enqueued += result.enqueued;
