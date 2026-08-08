@@ -54,6 +54,10 @@ the app's start command, and *not* per-instance. Behavior:
 - Applies `src/db/migrations/*.sql` in **filename order** (`001_…`, `002_…`).
 - Records applied versions in a `schema_migrations(version, applied_at)` ledger, so re-running is a
   **no-op** — safe on every deploy.
+- **Concurrency-safe:** the whole discovery→apply→record sequence runs under a session-level
+  Postgres advisory lock, so two release jobs running `migrate` at the same time cannot double-apply
+  a migration or race the ledger — the second blocks, then observes the first's result and migrates
+  nothing. The lock is released on success, error, and connection teardown.
 - Each migration runs in its **own transaction**: a failure rolls that migration back, aborts the
   run, and exits **non-zero** — the release pipeline halts before any new instance serves an
   unmigrated schema. Earlier migrations remain committed and correctly recorded.
@@ -129,8 +133,11 @@ For real pushes the platform must allow **outbound HTTPS to Apple**
 ## 5. Observability & operations
 
 - **Structured logs:** Fastify's pino logger emits **JSON to stdout** at `LOG_LEVEL`. Ship stdout to
-  the platform's log aggregator. No tokens, JWTs, IDs, or key material are logged (APNs errors are
-  redacted; the DEBUG-only iOS token print is excluded from Release).
+  the platform's log aggregator. **Sensitive** identifiers are never logged — APNs device tokens,
+  bearer tokens, JWTs, private-key material, and sensitive Apple configuration (Key/Team IDs); APNs
+  errors are redacted and the DEBUG-only iOS token print is excluded from Release. Fastify **does**
+  emit per-request IDs and ordinary network metadata (method, path, status, latency, remote address),
+  which are operationally useful and non-sensitive.
 - **Health probes:**
   - `GET /v1/health` — **liveness** (process up; never touches the DB). Use for restart decisions.
   - `GET /v1/ready` — **readiness** (pings Postgres; `200` ready / **`503` not-ready**). Use to gate
@@ -145,9 +152,23 @@ For real pushes the platform must allow **outbound HTTPS to Apple**
 The service is **horizontally scalable**. All shared state is in Postgres; there is no in-process
 session state, and bearer auth is DB-backed. Both workers use `FOR UPDATE SKIP LOCKED` with
 worker-id + unique-token + lease fencing, so multiple instances **safely compete** for delivery and
-polling work with mutual exclusion and no double-processing; an instance that dies mid-claim has its
-work reclaimed after lease expiry. **Constraint:** run `npm run migrate` **once per release** as a
-separate step — never rely on N instances racing to migrate on boot.
+polling work: at any instant a row is claimed by at most one worker, and an instance that dies
+mid-claim has its work reclaimed after lease expiry.
+
+**Delivery/processing semantics are at-least-once, not exactly-once.** The lease bounds how long a
+claim is protected; if a worker's *external* call (an APNs push, or a provider fetch) runs slower
+than the lease and the claim is reclaimed, a second attempt can overlap the first. The **database**
+side effects are fenced/idempotent where implemented — a completion/failure write requires the
+matching worker + token + an unexpired lease, so a stale worker's DB writes are dropped, and alert
+enqueue is deduped by `UNIQUE(flight_id, subscription_id, dedupe_key)`. But the external calls
+themselves may be delivered more than once. Operational consequence: APNs is inherently
+duplicate-tolerant per notification, and provider fetches are read-only/idempotent, so this is safe
+today; **any future provider or side-effecting call must be idempotent (or externally deduped)**.
+Tune the lease comfortably above the p99 external-call latency to keep overlap rare.
+
+**Constraint:** run `npm run migrate` **once per release** as a separate step. It is now safe under
+concurrent invocation (a Postgres advisory lock serializes runners), but running it as a distinct
+release step — not on every instance boot — keeps rollout ordering explicit.
 
 ---
 
