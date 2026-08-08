@@ -94,13 +94,23 @@ project is prepared for this:
   gets a 409 and cannot self-recover a bearer yet.)
 
 ### Owner-only Xcode / App Store Connect steps
-1. In **App Store Connect**, create the app record for `com.jarasoh.flightalert` (needs a
-   **1024×1024 app icon** and, for external testers, a **privacy policy URL** + privacy answers).
-2. In Xcode: sign in with the Apple Developer account, select the **Team** under Signing &
-   Capabilities (automatic signing), confirm **Push Notifications** capability.
-3. **Product → Archive** (Release), then **Distribute App → App Store Connect → Upload**.
-4. In App Store Connect → TestFlight, add the build to **internal testing** and install via the
-   TestFlight app on the iPhone.
+1. **App icon (required):** add a tracked **Xcode asset catalog** (`Assets.xcassets` with an
+   `AppIcon` set incl. the **1024×1024** marketing icon) and wire `ASSETCATALOG_COMPILER_APPICON_NAME`.
+   The repo ships no icon yet — this is an owner branding decision.
+2. **App Store Connect app record** for `com.jarasoh.flightalert`: set name, primary language,
+   category, and — required before external testing — a **privacy policy URL** and the App
+   Privacy answers. Each uploaded build needs a **unique build number** (`CURRENT_PROJECT_VERSION`);
+   bump it per upload (marketing version `0.1.0` can stay).
+3. **Xcode signing:** sign in with the Apple Developer account, select the **Team** under Signing
+   & Capabilities (automatic signing), confirm **Push Notifications** is present.
+4. **Archive + inspect:** **Product → Archive** (Release). In the Organizer, before uploading,
+   verify the **distribution-signed** archive's entitlements show `aps-environment = production`
+   (Right-click archive → Show in Finder → show package contents → the `.app`'s embedded
+   entitlements; or `codesign -d --entitlements :- <App>.app`). Then **Distribute App → App Store
+   Connect → Upload**.
+5. **TestFlight:** in App Store Connect → TestFlight, add yourself to an **Internal Testing** group
+   (internal testers must have an App Store Connect role — e.g. Admin/App Manager/Developer),
+   assign the build, and install via the TestFlight app on the iPhone.
 
 ### Blockers to a real end-to-end TestFlight push (beyond signing)
 - **Deployed backend:** the app must reach a running backend (set `FlightAlertAPIBaseURL`). No

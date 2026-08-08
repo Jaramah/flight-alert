@@ -9,6 +9,12 @@ enum CredentialState: Equatable {
     case readFailed
 }
 
+/// Whether a usable backend base URL is configured for this build.
+enum BackendConfigState: Equatable {
+    case configured(URL)
+    case unconfigured
+}
+
 /// App-wide session holding the device bearer token, persisted in the Keychain and shared
 /// across features (not trapped inside the push manager's private client — finding 5).
 @MainActor
@@ -16,34 +22,51 @@ final class DeviceSession: ObservableObject {
     static let shared = DeviceSession()
 
     private static let tokenAccount = "device-bearer-token"
+    /// The placeholder host that ships in the project; it is NEVER a valid runtime target.
+    static let placeholderHost = "api.flightalert.example"
 
-    /// The persisted device bearer token, if present.
     @Published private(set) var deviceToken: String?
-    /// Resolved credential state (present / missing / readFailed).
     @Published private(set) var credentialState: CredentialState = .missing
-    /// The underlying error when `credentialState == .readFailed`.
+    /// Whether a usable backend URL is configured (fail-closed in Release).
+    @Published private(set) var backendConfig: BackendConfigState = .unconfigured
     private(set) var readError: Error?
 
-    let baseURL: URL
     private let keychain: KeychainStore
 
-    /// Default backend base URL when the build hasn't configured one.
-    static let defaultBaseURL = URL(string: "https://api.flightalert.example")!
-
-    /// Resolve the backend base URL from the `FlightAlertAPIBaseURL` Info.plist value (set per
-    /// build — e.g. the deployed URL for TestFlight), falling back to the default. Only http(s)
-    /// URLs are accepted.
-    static func resolveBaseURL(_ configured: String?) -> URL {
-        if let s = configured, let u = URL(string: s), u.scheme == "https" || u.scheme == "http" {
-            return u
+    /// Strict validation: an absolute `https://` URL with a non-empty host that is NOT the
+    /// shipped placeholder. Returns nil otherwise. Pure — no environment policy, so it is
+    /// deterministically testable regardless of build configuration.
+    static func validatedHTTPSBaseURL(_ configured: String?) -> URL? {
+        guard let s = configured, !s.isEmpty,
+              let u = URL(string: s),
+              u.scheme?.lowercased() == "https",
+              let host = u.host, !host.isEmpty,
+              host.lowercased() != placeholderHost else {
+            return nil
         }
-        return defaultBaseURL
+        return u
     }
 
-    init(baseURL: URL? = nil, keychain: KeychainStore = KeychainStore()) {
-        self.baseURL = baseURL
-            ?? Self.resolveBaseURL(Bundle.main.object(forInfoDictionaryKey: "FlightAlertAPIBaseURL") as? String)
+    /// Resolve the backend base URL. Release requires a valid HTTPS URL (no silent fallback);
+    /// Debug adds an explicit local-dev convenience only.
+    static func resolveBaseURL(_ configured: String?) -> URL? {
+        if let u = validatedHTTPSBaseURL(configured) { return u }
+        #if DEBUG
+        return URL(string: "http://127.0.0.1:8080") // Debug-only local dev convenience.
+        #else
+        return nil
+        #endif
+    }
+
+    init(baseURLOverride: URL? = nil, keychain: KeychainStore = KeychainStore()) {
         self.keychain = keychain
+        if let o = baseURLOverride {
+            backendConfig = .configured(o)
+        } else if let u = Self.resolveBaseURL(Bundle.main.object(forInfoDictionaryKey: "FlightAlertAPIBaseURL") as? String) {
+            backendConfig = .configured(u)
+        } else {
+            backendConfig = .unconfigured // Release + missing/invalid/placeholder → fail closed
+        }
         do {
             if let token = try keychain.get(Self.tokenAccount) {
                 deviceToken = token
@@ -52,17 +75,23 @@ final class DeviceSession: ObservableObject {
                 credentialState = .missing
             }
         } catch {
-            // Do NOT treat a read failure as "no credential" — that could trigger an
-            // unnecessary recovery and rotate a still-valid bearer.
             readError = error
             credentialState = .readFailed
         }
     }
 
-    /// Recovery/registration should run ONLY when the credential is genuinely missing.
-    var shouldAttemptRecovery: Bool { credentialState == .missing }
+    /// Registration/recovery should run ONLY when the backend is configured AND the credential
+    /// is genuinely missing.
+    var shouldAttemptRecovery: Bool {
+        if case .configured = backendConfig, credentialState == .missing { return true }
+        return false
+    }
 
-    /// Persist a freshly issued bearer token. Throws if the Keychain write fails.
+    var baseURL: URL? {
+        if case .configured(let u) = backendConfig { return u }
+        return nil
+    }
+
     func store(deviceToken: String) throws {
         try keychain.set(deviceToken, for: Self.tokenAccount)
         self.deviceToken = deviceToken
@@ -70,15 +99,15 @@ final class DeviceSession: ObservableObject {
         self.readError = nil
     }
 
-    /// Clear the credential (e.g. on revoke/sign-out).
     func clear() throws {
         try keychain.delete(Self.tokenAccount)
         self.deviceToken = nil
         self.credentialState = .missing
     }
 
-    /// An API client configured with the current bearer token.
-    func makeClient() -> APIClient {
-        APIClient(baseURL: baseURL, deviceToken: deviceToken)
+    /// A configured API client, or nil when the backend URL is not configured (fail-closed).
+    func makeClient() -> APIClient? {
+        guard case .configured(let u) = backendConfig else { return nil }
+        return APIClient(baseURL: u, deviceToken: deviceToken)
     }
 }

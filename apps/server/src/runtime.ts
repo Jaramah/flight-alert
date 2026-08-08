@@ -6,6 +6,7 @@ import type { AppConfig } from './config/config.ts';
 import { createPool } from './db/index.ts';
 import { PgRepository } from './db/repository.ts';
 import { DeliveryWorker, type DeliveryWorkerOptions } from './polling/deliveryWorker.ts';
+import { PollingWorker, type PollingWorkerOptions } from './polling/pollingWorker.ts';
 import { ApnsPushSender, loadAndVerifyApnsKey, type PushSender } from './push/apns.ts';
 
 /** The lifecycle surface the runtime needs from a worker (lets tests inject a faulty stub). */
@@ -23,6 +24,10 @@ export interface RuntimeDeps {
   workerOptions?: DeliveryWorkerOptions;
   /** Replace the worker entirely (tests inject one whose start() throws). */
   workerOverride?: WorkerHandle;
+  /** Run the polling worker (default true). Delivery-focused tests set false for exact counts. */
+  pollingEnabled?: boolean;
+  /** Polling worker tuning (tests use short intervals / fixed clocks). */
+  pollingOptions?: PollingWorkerOptions;
 }
 
 /**
@@ -37,6 +42,7 @@ export class ServerRuntime {
   readonly repo: PgRepository;
   readonly app: FastifyInstance;
   readonly worker: WorkerHandle | null;
+  readonly pollingWorker: WorkerHandle | null;
   private readonly ownsPool: boolean;
   private listening = false;
   private stopped = false;
@@ -47,6 +53,7 @@ export class ServerRuntime {
     repo: PgRepository,
     app: FastifyInstance,
     worker: WorkerHandle | null,
+    pollingWorker: WorkerHandle | null,
     ownsPool: boolean,
   ) {
     this.config = config;
@@ -54,6 +61,7 @@ export class ServerRuntime {
     this.repo = repo;
     this.app = app;
     this.worker = worker;
+    this.pollingWorker = pollingWorker;
     this.ownsPool = ownsPool;
   }
 
@@ -78,7 +86,12 @@ export class ServerRuntime {
       }
       // else: APNs not configured (dev/no-op) → NO delivery worker starts in production.
 
-      return new ServerRuntime(config, pool, repo, app, worker, ownsPool);
+      // The polling worker turns tracked flights into observations (→ enqueued alerts). It
+      // drives whatever provider is configured and is independent of APNs delivery.
+      const pollingWorker: WorkerHandle | null =
+        (deps.pollingEnabled ?? true) ? new PollingWorker(repo, provider, deps.pollingOptions) : null;
+
+      return new ServerRuntime(config, pool, repo, app, worker, pollingWorker, ownsPool);
     } catch (err) {
       if (ownsPool) await pool.end().catch(() => undefined);
       throw err;
@@ -97,6 +110,7 @@ export class ServerRuntime {
         this.listening = true;
       }
       this.worker?.start(); // sync; may throw in tests → cleaned up below
+      this.pollingWorker?.start();
     } catch (err) {
       await this.stop().catch(() => undefined);
       throw err;
@@ -111,6 +125,7 @@ export class ServerRuntime {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    if (this.pollingWorker !== null) await this.pollingWorker.stop();
     if (this.worker !== null) await this.worker.stop();
     if (this.listening) {
       await this.app.close();

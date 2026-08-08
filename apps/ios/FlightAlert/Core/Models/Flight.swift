@@ -15,6 +15,8 @@ struct Endpoint: Codable, Hashable {
     let estimatedUtc: String?
     let actualUtc: String?
     let delayMinutes: Int?
+    let scheduledLocalDate: String
+    let timezone: String
 }
 
 struct NormalizedFlight: Codable, Identifiable, Hashable {
@@ -28,9 +30,27 @@ struct NormalizedFlight: Codable, Identifiable, Hashable {
     let departure: Endpoint
     let arrival: Endpoint
     let sourceUpdatedAt: String
+    let sourceSequence: Int?
     let observedAt: String
 }
 
 struct SearchResponse: Codable {
     let results: [NormalizedFlight]
+}
+
+/// A tracked subscription plus the flight's latest known state (nil until first observed).
+struct SubscriptionSummary: Codable, Identifiable, Hashable {
+    let id: String
+    let flightId: String
+    let active: Bool
+    let flight: NormalizedFlight?
+}
+
+struct SubscriptionsResponse: Codable {
+    let subscriptions: [SubscriptionSummary]
+}
+
+struct CreateSubscriptionResponse: Codable {
+    let subscription: SubscriptionSummary
+    let flight: NormalizedFlight
 }

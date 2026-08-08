@@ -48,6 +48,7 @@ test('the runtime worker drains the queue on its loop and stops cleanly', async 
       pool,
       sender: mockSender(mock.url),
       workerOptions: { intervalMs: 20, now: () => '2026-08-28T20:00:00.000Z' },
+      pollingEnabled: false, // isolate delivery counts from the poller
     });
     assert.notEqual(runtime.worker, null, 'worker wired when a sender is present');
     await runtime.start({ listen: false });

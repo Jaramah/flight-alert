@@ -45,6 +45,24 @@ struct APIClient {
         return response.results
     }
 
+    struct CreateSubscriptionRequest: Encodable {
+        let flightNumber: String
+        let date: String
+    }
+
+    /// POST /v1/subscriptions — start tracking a flight (auth required).
+    func createSubscription(flightNumber: String, date: String) async throws -> CreateSubscriptionResponse {
+        let url = baseURL.appendingPathComponent("v1/subscriptions")
+        return try await send(url, method: "POST", body: CreateSubscriptionRequest(flightNumber: flightNumber, date: date))
+    }
+
+    /// GET /v1/subscriptions — this device's tracked flights (auth required).
+    func listSubscriptions() async throws -> [SubscriptionSummary] {
+        let url = baseURL.appendingPathComponent("v1/subscriptions")
+        let response: SubscriptionsResponse = try await send(url, method: "GET", body: Optional<EmptyBody>.none)
+        return response.subscriptions
+    }
+
     private func send<Body: Encodable, T: Decodable>(
         _ url: URL,
         method: String,

@@ -37,14 +37,19 @@ final class DeviceSessionTests: XCTestCase {
         XCTAssertFalse(s.shouldAttemptRecovery, "a read failure must NOT trigger recovery")
     }
 
-    func testResolveBaseURLUsesConfiguredHTTPSValue() {
-        let u = DeviceSession.resolveBaseURL("https://api.example.com")
-        XCTAssertEqual(u.absoluteString, "https://api.example.com")
+    // Strict validation is fail-closed and environment-independent (pure), so it is tested
+    // directly for every rejected shape plus the one accepted shape.
+    func testValidatedHTTPSBaseURLAcceptsOnlyRealHTTPS() {
+        XCTAssertEqual(DeviceSession.validatedHTTPSBaseURL("https://api.example.com")?.absoluteString,
+                       "https://api.example.com")
     }
 
-    func testResolveBaseURLFallsBackForMissingOrInvalidValue() {
-        XCTAssertEqual(DeviceSession.resolveBaseURL(nil), DeviceSession.defaultBaseURL)
-        XCTAssertEqual(DeviceSession.resolveBaseURL(""), DeviceSession.defaultBaseURL)
-        XCTAssertEqual(DeviceSession.resolveBaseURL("ftp://nope"), DeviceSession.defaultBaseURL)
+    func testValidatedHTTPSBaseURLRejectsMissingMalformedHTTPHostlessAndPlaceholder() {
+        XCTAssertNil(DeviceSession.validatedHTTPSBaseURL(nil), "missing")
+        XCTAssertNil(DeviceSession.validatedHTTPSBaseURL(""), "empty")
+        XCTAssertNil(DeviceSession.validatedHTTPSBaseURL("not a url"), "malformed")
+        XCTAssertNil(DeviceSession.validatedHTTPSBaseURL("http://api.example.com"), "http rejected")
+        XCTAssertNil(DeviceSession.validatedHTTPSBaseURL("https://"), "hostless rejected")
+        XCTAssertNil(DeviceSession.validatedHTTPSBaseURL("https://api.flightalert.example"), "placeholder rejected")
     }
 }

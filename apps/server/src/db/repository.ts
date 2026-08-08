@@ -17,6 +17,17 @@ export interface SubscriptionRow {
   flightId: string;
   active: boolean;
   createdAt: string;
+  /** Latest normalized snapshot for the flight, or null if none observed yet. */
+  flight: NormalizedFlight | null;
+}
+
+/** A flight the poller has claimed to fetch this tick. */
+export interface PollableFlight {
+  id: string;
+  flightIata: string;
+  depAirport: string;
+  flightLocalDate: string;
+  providerRef: string | null;
 }
 
 export interface ApplyObservationResult {
@@ -260,7 +271,7 @@ export class PgRepository {
       );
       await client.query('COMMIT');
       const r = rows[0];
-      return { id: r.id, flightId: r.flight_id, active: r.active, createdAt: r.created_at };
+      return { id: r.id, flightId: r.flight_id, active: r.active, createdAt: r.created_at, flight: null };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -271,11 +282,69 @@ export class PgRepository {
 
   async listSubscriptions(deviceId: string): Promise<SubscriptionRow[]> {
     const { rows } = await this.pool.query(
-      `SELECT id, flight_id, active, created_at FROM subscriptions
-       WHERE device_id = $1 AND active ORDER BY created_at DESC`,
+      `SELECT s.id, s.flight_id, s.active, s.created_at, fs.snapshot
+       FROM subscriptions s
+       LEFT JOIN LATERAL (
+         SELECT snapshot FROM flight_states fs2
+         WHERE fs2.flight_id = s.flight_id
+         ORDER BY fs2.observation_version DESC LIMIT 1
+       ) fs ON TRUE
+       WHERE s.device_id = $1 AND s.active
+       ORDER BY s.created_at DESC`,
       [deviceId],
     );
-    return rows.map((r) => ({ id: r.id, flightId: r.flight_id, active: r.active, createdAt: r.created_at }));
+    return rows.map((r) => ({
+      id: r.id,
+      flightId: r.flight_id,
+      active: r.active,
+      createdAt: r.created_at,
+      flight: (r.snapshot as NormalizedFlight | null) ?? null,
+    }));
+  }
+
+  // ---- Polling ------------------------------------------------------------
+
+  /**
+   * Atomically claim due, non-terminal flights to poll and push their `next_poll_at` forward
+   * by a short lease (so a concurrent poller skips them and a failed poll retries after the
+   * lease). Uses the canonical CTE `FOR UPDATE SKIP LOCKED` dequeue.
+   */
+  async claimFlightsToPoll(
+    now: string,
+    opts: { leaseSeconds?: number; limit?: number } = {},
+  ): Promise<PollableFlight[]> {
+    const leaseSeconds = opts.leaseSeconds ?? 30;
+    const limit = opts.limit ?? 50;
+    const { rows } = await this.pool.query(
+      `WITH due AS (
+         SELECT id FROM flights
+         WHERE terminal_at IS NULL AND next_poll_at <= $1::timestamptz
+         ORDER BY next_poll_at
+         FOR UPDATE SKIP LOCKED
+         LIMIT $3
+       )
+       UPDATE flights f
+         SET next_poll_at = $1::timestamptz + make_interval(secs => $2::float8)
+       FROM due WHERE f.id = due.id
+       RETURNING f.id, f.flight_iata, f.dep_airport,
+         to_char(f.flight_local_date, 'YYYY-MM-DD') AS flight_local_date, f.provider_ref`,
+      [now, leaseSeconds, limit],
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      flightIata: r.flight_iata,
+      depAirport: r.dep_airport,
+      flightLocalDate: r.flight_local_date,
+      providerRef: r.provider_ref,
+    }));
+  }
+
+  /** Set a flight's next poll time (called after a successful poll, from the cadence). */
+  async setNextPoll(flightId: string, nextPollAt: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE flights SET next_poll_at = $2::timestamptz WHERE id = $1 AND terminal_at IS NULL`,
+      [flightId, nextPollAt],
+    );
   }
 
   async deactivateSubscription(deviceId: string, subscriptionId: string): Promise<boolean> {
