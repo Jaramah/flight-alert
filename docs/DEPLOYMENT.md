@@ -97,9 +97,9 @@ store, never committed. Names and validation only — no values are inspected or
 | `PORT` | no | `8080` | no | Integer; non-integer → startup error |
 | `LOG_LEVEL` | no | `info` | no | pino level (`fatal`…`trace`, `silent`) |
 | `DATABASE_URL` | **yes (prod)** | localhost dev URL | **yes** | Postgres connection string. The localhost default is dev-only; production **must** set it or `/v1/ready` fails closed |
-| `PROVIDER` | no | `mock` | no | Provider adapter id. Only `mock` implemented today |
-| `PROVIDER_API_KEY` | provider-dependent | — | **yes** | Passed to the provider adapter |
-| `PROVIDER_BASE_URL` | provider-dependent | — | no | Provider endpoint override |
+| `PROVIDER` | no | `mock` | no | Provider adapter id: `mock` or `aerodatabox` |
+| `PROVIDER_API_KEY` | provider-dependent | — | **yes** | Passed to the provider adapter. **Required** when `PROVIDER=aerodatabox` |
+| `PROVIDER_BASE_URL` | provider-dependent | — | no | Provider endpoint override. For `aerodatabox`, defaults to the RapidAPI host (`X-RapidAPI-*` auth); set a direct/API.Market URL to use `x-api-key` auth |
 | `APNS_KEY_PATH` | for real push | — | **yes (file)** | Path to the APNs `.p8`. Absent → delivery worker off unless `APNS_ALLOW_NOOP` |
 | `APNS_KEY_ID` | for real push | — | **yes** | **Exactly 10 alphanumeric chars** (validated; error redacts value, reports length) |
 | `APNS_TEAM_ID` | for real push | — | **yes** | **Exactly 10 alphanumeric chars** (validated; redacted) |
